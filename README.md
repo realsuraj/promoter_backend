@@ -13,6 +13,8 @@ CREATE DATABASE kiosk OWNER kiosk_app;
 
 The service runs the PostgreSQL-compatible `schema.sql` at startup and stores operational data in the `kiosk` database.
 
+Kiosk locations are stored in a shared `locations` master table. Admin promoter assignments and product stock reference its location IDs; existing promoter locations and stock are normalized into the master list at startup.
+
 ## Start locally
 
 ```sh
