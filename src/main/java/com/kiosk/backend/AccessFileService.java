@@ -48,7 +48,7 @@ class AccessFileService {
     profile.putAll(Map.of("shiftId", "day", "shiftName", "Assigned shift", "graceMinutes", 10, "trackingAuthorized", false, "serverTime", Instant.now().toString()));
     List<Map<String, Object>> products = new ArrayList<>();
     for (String productId : productIds) {
-      var found = database.queryForList("SELECT p.id,p.name,p.sku,p.price AS \"sellingPrice\",COALESCE(s.stock,0) AS \"availableQuantity\" FROM products p LEFT JOIN product_location_stock s ON s.product_id=p.id AND s.location_id=? WHERE p.id=? AND p.status='Active' AND p.product_type='SALE'", profile.get("locationId"), productId);
+      var found = database.queryForList("SELECT p.id,p.name,p.sku,p.image_url AS \"imageUrl\",p.price AS \"sellingPrice\",COALESCE(s.stock,0) AS \"availableQuantity\" FROM products p LEFT JOIN product_location_stock s ON s.product_id=p.id AND s.location_id=? WHERE p.id=? AND p.status='Active' AND p.product_type='SALE'", profile.get("locationId"), productId);
       if (found.isEmpty()) throw new IllegalArgumentException("One of the selected products is no longer active.");
       products.add(found.get(0));
     }
