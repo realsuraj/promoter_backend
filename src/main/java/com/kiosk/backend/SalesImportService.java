@@ -1,0 +1,214 @@
+package com.kiosk.backend;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.*;
+
+@Service
+class SalesImportService {
+  private final JdbcTemplate database;
+  private final ObjectMapper mapper;
+  private final LocationEvidenceService locationEvidence;
+  SalesImportService(JdbcTemplate database, ObjectMapper mapper, LocationEvidenceService locationEvidence) { this.database = database; this.mapper = mapper; this.locationEvidence = locationEvidence; }
+
+  @Transactional
+  public Map<String, Integer> importBackup(Map<String, List<Map<String, String>>> backup) {
+    int salesAdded = 0, salesSkipped = 0, presenceAdded = 0, presenceUpdated = 0, presenceSkipped = 0, locationSamplesAdded = 0, locationSamplesSkipped = 0;
+    Set<String> saleKeys = new HashSet<>();
+    Set<String> presenceKeys = new HashSet<>();
+    for (var row : backup.get("kiosk_export_sales")) {
+      if (row.get("access_id") == null) {
+        verifyOnlineSale(row);
+        salesSkipped++;
+        continue;
+      }
+      Grant grant = grant(row);
+      String saleLocation = required(grant.profile().path("locationId").asText(), "kiosk", 80);
+      String key = required(row.get("sale_id"), "sale ID", 120);
+      if (!saleKeys.add(grant.promoterId() + ":" + key)) throw invalid("Duplicate sale ID in file.");
+      String status = required(row.get("status"), "sale status", 30);
+      if (!Set.of("PENDING", "SYNCED", "REJECTED", "REQUIRES_REVIEW").contains(status)) throw invalid("Unknown sale status.");
+      LocalDateTime created = timestamp(row.get("created_at_utc"));
+      JsonNode rawItems = json(row.get("items_json"));
+      if (!rawItems.isArray() || rawItems.isEmpty()) throw invalid("Sale must contain items.");
+      List<ImportItem> items = new ArrayList<>();
+      BigDecimal total = BigDecimal.ZERO;
+      for (JsonNode rawItem : rawItems) {
+        String productId = required(rawItem.path("productId").asText(), "product ID", 36);
+        JsonNode assigned = grant.products().get(productId);
+        if (assigned == null) throw invalid("A sale uses a product not assigned in the candidate access file.");
+        BigDecimal price = money(rawItem.path("unitPrice").asText());
+        if (price.compareTo(money(assigned.path("sellingPrice").asText())) != 0) throw invalid("Sale price does not match the admin-issued catalog.");
+        int quantity = integer(rawItem.path("quantity").asText());
+        if (database.queryForList("SELECT id FROM products WHERE id=?", productId).isEmpty()) throw invalid("An assigned product no longer exists. Restore it before importing.");
+        items.add(new ImportItem(productId, assigned.path("name").asText(), assigned.path("sku").asText(), quantity, price));
+        total = total.add(price.multiply(BigDecimal.valueOf(quantity)));
+      }
+      if (total.compareTo(new BigDecimal("9999999999.99")) > 0) throw invalid("Sale total is too large.");
+      String serverId = row.get("server_transaction_id");
+      if (serverId != null) required(serverId, "server transaction ID", 80);
+      String priorImport = existingId("SELECT sale_id FROM imported_sales WHERE owner_id=? AND source_sale_id=?", grant.promoterId(), key);
+      var existing = database.queryForList("SELECT id,promoter_id FROM sales WHERE id=? OR idempotency_key=? OR transaction_id=? FOR UPDATE", priorImport, key, serverId);
+      if (existing.size() > 1) throw invalid("Sale identifiers conflict with existing sales.");
+      if (!existing.isEmpty()) {
+        var match = existing.get(0);
+        if (!grant.promoterId().equals(match.get("promoter_id"))) throw invalid("Sale belongs to a different candidate.");
+        String matchedId = match.get("id").toString();
+        verifyItems(matchedId, items);
+        if (priorImport == null) database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, matchedId);
+        salesSkipped++;
+        continue;
+      }
+      if (priorImport != null) throw invalid("A previously imported sale was deleted. Restore it before importing.");
+      if (status.equals("SYNCED") || serverId != null) throw invalid("A claimed synchronized sale was not found in Admin.");
+      if (status.equals("PENDING")) {
+        for (var item : items) {
+          if (database.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?", item.quantity(), item.productId(), saleLocation, item.quantity()) != 1) {
+            throw invalid("Insufficient stock for " + item.name() + ". No changes were saved.");
+          }
+          database.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?", item.productId(), item.productId());
+        }
+      }
+      String saleId = id();
+      database.update("INSERT INTO sales VALUES(?,?,?,?,?,?,?)", saleId, "IMP-" + id(), grant.promoterId(), created, total, status.equals("PENDING") ? "CONFIRMED" : status, key);
+      for (var item : items) database.update("INSERT INTO sale_items VALUES(?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), item.price().multiply(BigDecimal.valueOf(item.quantity())));
+      database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, saleId);
+      salesAdded++;
+    }
+    for (var row : backup.get("kiosk_export_presence")) {
+      Grant grant = grant(row);
+      String sourceId = required(row.get("presence_id"), "presence ID", 120);
+      if (!presenceKeys.add(grant.promoterId() + ":" + sourceId)) throw invalid("Duplicate presence ID in file.");
+      JsonNode presence = json(row.get("presence_json"));
+      String locationId = required(presence.path("locationId").asText(), "location", 80);
+      if (!locationId.equals(grant.profile().path("locationId").asText())) throw invalid("Presence location does not match the candidate assignment.");
+      LocalDateTime start = timestamp(presence.path("checkedInAtUtc").asText());
+      LocalDateTime end = presence.path("checkedOutAtUtc").isNull() || presence.path("checkedOutAtUtc").isMissingNode()
+          ? null : timestamp(presence.path("checkedOutAtUtc").asText());
+      if (end != null && end.isBefore(start)) throw invalid("Checkout cannot precede check-in.");
+      var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE owner_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
+      if (existing.isEmpty()) {
+        database.update("INSERT INTO presence_reports VALUES(?,?,?,?,?,?,?,?,?)", id(), grant.promoterId(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
+            required(grant.profile().path("locationName").asText(), "location name", 160), start, end);
+        presenceAdded++;
+      } else {
+        var match = existing.get(0);
+        LocalDateTime previousStart = ((java.sql.Timestamp) match.get("checked_in_at")).toLocalDateTime();
+        LocalDateTime previousEnd = match.get("checked_out_at") == null ? null : ((java.sql.Timestamp) match.get("checked_out_at")).toLocalDateTime();
+        if (!row.get("access_id").equals(match.get("access_id")) || !previousStart.equals(start)) throw invalid("Presence record conflicts with existing data.");
+        if (previousEnd == null && end != null) {
+          database.update("UPDATE presence_reports SET checked_out_at=? WHERE id=?", end, match.get("id"));
+          presenceUpdated++;
+        } else if (previousEnd != null && end != null && !previousEnd.equals(end)) {
+          throw invalid("Checkout conflicts with an existing presence record.");
+        } else {
+          presenceSkipped++;
+        }
+      }
+    }
+    for (var row : backup.getOrDefault("kiosk_export_location_events", List.of())) {
+      String promoterId;
+      boolean trustedAccess = row.get("access_id") != null;
+      if (trustedAccess) promoterId = grant(row).promoterId();
+      else {
+        promoterId = required(row.get("owner_id"), "promoter ID", 36);
+        if (database.queryForList("SELECT id FROM promoters WHERE id=?", promoterId).isEmpty()) throw invalid("A GPS sample without an admin access file must match an existing promoter.");
+      }
+      String eventId = required(row.get("event_id"), "location event ID", 36);
+      if (!database.queryForList("SELECT event_id FROM location_events WHERE event_id=?", eventId).isEmpty()) {
+        locationSamplesSkipped++;
+        continue;
+      }
+      Map<String, Object> event = new HashMap<>();
+      event.put("eventId", eventId);
+      event.put("capturedAt", required(row.get("captured_at_utc"), "location timestamp", 64));
+      event.put("latitude", row.get("latitude"));
+      event.put("longitude", row.get("longitude"));
+      event.put("accuracyMeters", row.get("accuracy_meters"));
+      event.put("source", required(row.get("source"), "location source", 30));
+      event.put("mockLocation", "true".equalsIgnoreCase(row.get("mock_location")));
+      event.put("deviceId", required(row.get("device_id"), "location device ID", 120));
+      event.put("sequence", row.get("sequence_number"));
+      event.put("trustedAccess", trustedAccess);
+      if (!trustedAccess) event.put("source", "OFFLINE_IMPORT");
+      Map<String, Object> result = locationEvidence.record(promoterId, event);
+      if ("DUPLICATE_SEQUENCE".equals(result.get("status"))) locationSamplesSkipped++;
+      else locationSamplesAdded++;
+    }
+    return Map.of("salesAdded", salesAdded, "salesSkipped", salesSkipped, "presenceAdded", presenceAdded, "presenceUpdated", presenceUpdated, "presenceSkipped", presenceSkipped, "locationSamplesAdded", locationSamplesAdded, "locationSamplesSkipped", locationSamplesSkipped);
+  }
+
+  private Grant grant(Map<String, String> row) {
+    String ownerId = required(row.get("owner_id"), "candidate ID", 36);
+    String accessId = required(row.get("access_id"), "admin access file ID", 36);
+    var found = database.queryForList("SELECT a.promoter_id,a.profile_json,a.products_json FROM issued_access a JOIN promoters p ON p.id=a.promoter_id WHERE a.id=? AND a.promoter_id=?", accessId, ownerId);
+    if (found.isEmpty()) throw invalid("Unknown candidate access file. Admin must issue the file before records can be imported.");
+    var source = found.get(0);
+    Map<String, JsonNode> products = new HashMap<>();
+    for (JsonNode product : json(source.get("products_json").toString())) products.put(product.path("id").asText(), product);
+    return new Grant(ownerId, json(source.get("profile_json").toString()), products);
+  }
+
+  private void verifyOnlineSale(Map<String, String> row) {
+    if (!"SYNCED".equals(row.get("status")) || row.get("server_transaction_id") == null) {
+      throw invalid("Pending sales require an admin-issued candidate file.");
+    }
+    var existing = database.queryForList("SELECT id FROM sales WHERE transaction_id=? AND promoter_id=?", row.get("server_transaction_id"), row.get("owner_id"));
+    if (existing.isEmpty()) throw invalid("The synchronized sale does not match Admin records.");
+    JsonNode rawItems = json(row.get("items_json"));
+    if (!rawItems.isArray() || rawItems.isEmpty()) throw invalid("Sale must contain items.");
+    var items = new ArrayList<ImportItem>();
+    for (JsonNode item : rawItems) items.add(new ImportItem(required(item.path("productId").asText(), "product ID", 36), "", "", integer(item.path("quantity").asText()), money(item.path("unitPrice").asText())));
+    verifyItems(existing.get(0).get("id").toString(), items);
+  }
+
+  private void verifyItems(String saleId, List<ImportItem> items) {
+    var existing = database.queryForList("SELECT product_id,quantity,unit_price FROM sale_items WHERE sale_id=?", saleId).stream()
+        .map(row -> signature(row.get("product_id").toString(), ((Number) row.get("quantity")).intValue(), new BigDecimal(row.get("unit_price").toString()))).sorted().toList();
+    var incoming = items.stream().map(item -> signature(item.productId(), item.quantity(), item.price())).sorted().toList();
+    if (!existing.equals(incoming)) throw invalid("Existing sale has different items or prices.");
+  }
+  private static String signature(String product, int quantity, BigDecimal price) { return product + ":" + quantity + ":" + price.setScale(2, RoundingMode.UNNECESSARY); }
+  private String existingId(String sql, Object... args) { var rows = database.queryForList(sql, String.class, args); return rows.isEmpty() ? null : rows.get(0); }
+  private JsonNode json(String value) {
+    try {
+      if (value == null) throw invalid("Missing JSON data.");
+      JsonNode result = mapper.readTree(value);
+      if (result == null) throw invalid("Missing JSON data.");
+      return result;
+    } catch (JsonProcessingException error) { throw invalid("Invalid JSON data."); }
+  }
+  private static LocalDateTime timestamp(String value) {
+    try { return OffsetDateTime.parse(required(value, "timestamp", 80)).withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime().truncatedTo(java.time.temporal.ChronoUnit.MILLIS); }
+    catch (java.time.DateTimeException error) { throw invalid("Invalid timestamp."); }
+  }
+  private static String required(String value, String field, int limit) {
+    if (value == null || value.isBlank() || value.length() > limit || value.indexOf('\0') >= 0) throw invalid("Invalid " + field + ".");
+    return value;
+  }
+  private static BigDecimal money(String value) {
+    try {
+      BigDecimal amount = new BigDecimal(value).setScale(2, RoundingMode.UNNECESSARY);
+      if (amount.signum() < 0 || amount.compareTo(new BigDecimal("9999999999.99")) > 0) throw invalid("Invalid price.");
+      return amount;
+    } catch (NullPointerException | NumberFormatException | ArithmeticException error) { throw invalid("Invalid price."); }
+  }
+  private static int integer(String value) {
+    try { int quantity = Integer.parseInt(value); if (quantity < 1) throw invalid("Quantity must be positive."); return quantity; }
+    catch (NumberFormatException error) { throw invalid("Quantity must be a whole number."); }
+  }
+  private static String id() { return UUID.randomUUID().toString(); }
+  private static IllegalArgumentException invalid(String message) { return new IllegalArgumentException(message); }
+  private record Grant(String promoterId, JsonNode profile, Map<String, JsonNode> products) {}
+  private record ImportItem(String productId, String name, String sku, int quantity, BigDecimal price) {}
+}
