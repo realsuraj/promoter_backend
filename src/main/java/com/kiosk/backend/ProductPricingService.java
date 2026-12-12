@@ -29,8 +29,12 @@ final class ProductPricingService {
       for (String id : selected) {
         var product = products.stream().filter(item -> id.equals(item.get("id"))).findFirst()
             .orElseThrow(() -> invalid("One of the selected products is no longer active."));
-        if (!"PARENT".equals(product.get("role"))) throw invalid("Select parent products; their linked children are included automatically.");
         included.add(id);
+      }
+      // A child belongs to one or more parent packs. Include those packs so the
+      // offline catalog remains sellable, then include every child in each pack.
+      for (var product : products) if ("CHILD".equals(product.get("role")) && included.contains(product.get("id"))) {
+        for (Object parentId : (List<?>)product.get("parentIds")) included.add(parentId.toString());
       }
       for (var product : products) if ("CHILD".equals(product.get("role")) &&
           ((List<?>)product.get("parentIds")).stream().anyMatch(included::contains)) included.add(product.get("id").toString());
@@ -144,7 +148,7 @@ final class ProductPricingService {
     var parentIds=new ArrayList<String>();
     if (role.equals("CHILD")) {
       Object raw=product.get("parentIds");
-      if (!(raw instanceof List<?> requested) || requested.isEmpty()) throw invalid("Create or select at least one parent product first.");
+      if (!(raw instanceof List<?> requested)) throw invalid("Choose a valid list of parent products.");
       var seen=new HashSet<String>();
       for (var value:requested) {
         String parentId=Objects.toString(value,"");
