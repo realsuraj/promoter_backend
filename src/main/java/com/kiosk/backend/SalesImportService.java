@@ -42,6 +42,8 @@ class SalesImportService {
       JsonNode rawItems = json(row.get("items_json"));
       if (!rawItems.isArray() || rawItems.isEmpty()) throw invalid("Sale must contain items.");
       List<ImportItem> items = new ArrayList<>();
+      Map<String,Map<String,Object>> catalog = new HashMap<>();
+      grant.products().forEach((id, product) -> catalog.put(id,mapper.convertValue(product,Map.class)));
       BigDecimal total = BigDecimal.ZERO;
       for (JsonNode rawItem : rawItems) {
         String productId = required(rawItem.path("productId").asText(), "product ID", 36);
@@ -51,7 +53,8 @@ class SalesImportService {
         if (price.compareTo(money(assigned.path("sellingPrice").asText())) != 0) throw invalid("Sale price does not match the admin-issued catalog.");
         int quantity = integer(rawItem.path("quantity").asText());
         if (database.queryForList("SELECT id FROM products WHERE id=?", productId).isEmpty()) throw invalid("An assigned product no longer exists. Restore it before importing.");
-        items.add(new ImportItem(productId, assigned.path("name").asText(), assigned.path("sku").asText(), quantity, price));
+        var children = PackContents.resolve(productId,quantity,rawItem.has("children") ? mapper.convertValue(rawItem.get("children"),List.class) : null,catalog);
+        items.add(new ImportItem(productId, assigned.path("name").asText(), assigned.path("sku").asText(), quantity, price,children));
         total = total.add(price.multiply(BigDecimal.valueOf(quantity)));
       }
       if (total.compareTo(new BigDecimal("9999999999.99")) > 0) throw invalid("Sale total is too large.");
@@ -72,16 +75,16 @@ class SalesImportService {
       if (priorImport != null) throw invalid("A previously imported sale was deleted. Restore it before importing.");
       if (status.equals("SYNCED") || serverId != null) throw invalid("A claimed synchronized sale was not found in Admin.");
       if (status.equals("PENDING")) {
-        for (var item : items) {
-          if (database.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?", item.quantity(), item.productId(), saleLocation, item.quantity()) != 1) {
-            throw invalid("Insufficient stock for " + item.name() + ". No changes were saved.");
-          }
-          database.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?", item.productId(), item.productId());
+        var stockItems = items.stream().map(item -> Map.<String,Object>of("productId",item.productId(),"quantity",item.quantity(),"children",item.children())).toList();
+        for (var entry : PackContents.stockQuantities(stockItems).entrySet()) {
+          if (database.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),saleLocation,entry.getValue())!=1)
+            throw invalid("Insufficient stock for " + grant.products().get(entry.getKey()).path("name").asText() + ". No changes were saved.");
+          database.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?",entry.getKey(),entry.getKey());
         }
       }
       String saleId = id();
       database.update("INSERT INTO sales VALUES(?,?,?,?,?,?,?)", saleId, "IMP-" + id(), grant.promoterId(), created, total, status.equals("PENDING") ? "CONFIRMED" : status, key);
-      for (var item : items) database.update("INSERT INTO sale_items VALUES(?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), item.price().multiply(BigDecimal.valueOf(item.quantity())));
+      for (var item : items) database.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), item.price().multiply(BigDecimal.valueOf(item.quantity())),stringify(item.children()));
       database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, saleId);
       salesAdded++;
     }
@@ -168,17 +171,24 @@ class SalesImportService {
     JsonNode rawItems = json(row.get("items_json"));
     if (!rawItems.isArray() || rawItems.isEmpty()) throw invalid("Sale must contain items.");
     var items = new ArrayList<ImportItem>();
-    for (JsonNode item : rawItems) items.add(new ImportItem(required(item.path("productId").asText(), "product ID", 36), "", "", integer(item.path("quantity").asText()), money(item.path("unitPrice").asText())));
+    for (JsonNode item : rawItems) items.add(new ImportItem(required(item.path("productId").asText(), "product ID", 36), "", "", integer(item.path("quantity").asText()), money(item.path("unitPrice").asText()),item.has("children") ? mapper.convertValue(item.get("children"),List.class) : List.of()));
     verifyItems(existing.get(0).get("id").toString(), items);
   }
 
   private void verifyItems(String saleId, List<ImportItem> items) {
-    var existing = database.queryForList("SELECT product_id,quantity,unit_price FROM sale_items WHERE sale_id=?", saleId).stream()
-        .map(row -> signature(row.get("product_id").toString(), ((Number) row.get("quantity")).intValue(), new BigDecimal(row.get("unit_price").toString()))).sorted().toList();
-    var incoming = items.stream().map(item -> signature(item.productId(), item.quantity(), item.price())).sorted().toList();
+    var existing = database.queryForList("SELECT product_id,quantity,unit_price,children_json FROM sale_items WHERE sale_id=?", saleId).stream()
+        .map(row -> signature(row.get("product_id").toString(), ((Number) row.get("quantity")).intValue(), new BigDecimal(row.get("unit_price").toString()),mapper.convertValue(json(row.get("children_json").toString()),List.class))).sorted().toList();
+    var incoming = items.stream().map(item -> signature(item.productId(), item.quantity(), item.price(),item.children())).sorted().toList();
     if (!existing.equals(incoming)) throw invalid("Existing sale has different items or prices.");
   }
-  private static String signature(String product, int quantity, BigDecimal price) { return product + ":" + quantity + ":" + price.setScale(2, RoundingMode.UNNECESSARY); }
+  private static String signature(String product, int quantity, BigDecimal price, List<Map<String,Object>> children) {
+    var contents = children.stream().map(child -> Objects.toString(child.get("productId"),"")+":"+PackContents.quantity(child.get("quantity"))).sorted().toList();
+    return product+":"+quantity+":"+price.setScale(2,RoundingMode.UNNECESSARY)+":"+contents;
+  }
+  private String stringify(Object value) {
+    try { return mapper.writeValueAsString(value); }
+    catch (JsonProcessingException error) { throw invalid("Invalid pack contents."); }
+  }
   private String existingId(String sql, Object... args) { var rows = database.queryForList(sql, String.class, args); return rows.isEmpty() ? null : rows.get(0); }
   private JsonNode json(String value) {
     try {
@@ -210,5 +220,5 @@ class SalesImportService {
   private static String id() { return UUID.randomUUID().toString(); }
   private static IllegalArgumentException invalid(String message) { return new IllegalArgumentException(message); }
   private record Grant(String promoterId, JsonNode profile, Map<String, JsonNode> products) {}
-  private record ImportItem(String productId, String name, String sku, int quantity, BigDecimal price) {}
+  private record ImportItem(String productId, String name, String sku, int quantity, BigDecimal price,List<Map<String,Object>> children) {}
 }

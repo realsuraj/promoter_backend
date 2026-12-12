@@ -1,0 +1,72 @@
+package com.kiosk.backend;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.*;
+
+final class PackSalesService {
+  private final JdbcTemplate db;
+  private final ObjectMapper mapper = new ObjectMapper();
+  PackSalesService(JdbcTemplate db) { this.db = db; }
+
+  List<Map<String,Object>> historyItems(String saleId) {
+    var items = db.queryForList("SELECT product_id AS \"productId\",product_name AS \"productName\",sku,quantity,unit_price AS \"unitPrice\",total_amount AS \"totalAmount\",children_json FROM sale_items WHERE sale_id=?",saleId);
+    for (var item : items) {
+      try { item.put("children",mapper.readValue(Objects.toString(item.remove("children_json"),"[]"),List.class)); }
+      catch (JsonProcessingException error) { throw new IllegalStateException("Invalid stored pack contents.",error); }
+    }
+    return items;
+  }
+
+  Map<String,Object> create(String promoterId, String key, Map<String,Object> body) {
+    if (key != null) {
+      var existing = db.queryForList("SELECT transaction_id,promoter_id FROM sales WHERE idempotency_key=?", key);
+      if (!existing.isEmpty()) {
+        if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw new ResponseStatusException(HttpStatus.CONFLICT,"Sale ID belongs to another promoter.");
+        return Map.of("transactionId",existing.get(0).get("transaction_id"));
+      }
+    }
+    String location = Objects.toString(db.queryForMap("SELECT location_id FROM promoters WHERE id=?",promoterId).get("location_id"), "");
+    if (location.isBlank()) throw new IllegalArgumentException("Assign a kiosk before recording sales.");
+    if (!(body.get("items") instanceof List<?> items) || items.isEmpty() || items.size()>50) throw new IllegalArgumentException("A sale must contain 1 to 50 parents.");
+    var catalog = new HashMap<String,Map<String,Object>>();
+    new ProductPricingService(db).mobileCatalog(location,null).forEach(product -> catalog.put(product.get("id").toString(),product));
+    var resolved = new ArrayList<Map<String,Object>>();
+    var seen = new HashSet<String>();
+    BigDecimal total = BigDecimal.ZERO;
+    for (var value : items) {
+      if (!(value instanceof Map<?,?> item)) throw new IllegalArgumentException("Invalid sale item.");
+      String id = Objects.toString(item.get("productId"), "");
+      if (!seen.add(id)) throw new IllegalArgumentException("Combine quantities for the same parent.");
+      int quantity = PackContents.quantity(item.get("quantity"));
+      var children = PackContents.resolve(id,quantity,item.get("children"),catalog);
+      var parent = catalog.get(id);
+      BigDecimal price = new BigDecimal(parent.get("sellingPrice").toString());
+      if (price.signum()<=0) throw new IllegalArgumentException("Set a selling price before recording this parent.");
+      BigDecimal amount = price.multiply(BigDecimal.valueOf(quantity));
+      total = total.add(amount);
+      resolved.add(Map.of("productId",id,"productName",parent.get("name"),"sku",parent.get("sku"),"quantity",quantity,"unitPrice",price,"totalAmount",amount,"children",children));
+    }
+    if (total.compareTo(new BigDecimal("9999999999.99"))>0) throw new IllegalArgumentException("Sale total is too large.");
+    for (var entry : PackContents.stockQuantities(resolved).entrySet()) {
+      if (db.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),location,entry.getValue())!=1)
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"Insufficient stock for " + catalog.get(entry.getKey()).get("name") + " at this kiosk.");
+      db.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?",entry.getKey(),entry.getKey());
+    }
+    String saleId=UUID.randomUUID().toString(), transactionId="SALE-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();
+    db.update("INSERT INTO sales VALUES(?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key);
+    for (var item : resolved) db.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)",
+        UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),item.get("totalAmount"),json(item.get("children")));
+    return Map.of("transactionId",transactionId,"totalAmount",total,"status","CONFIRMED");
+  }
+  private String json(Object value) {
+    try { return mapper.writeValueAsString(value); }
+    catch (JsonProcessingException error) { throw new IllegalArgumentException("Invalid pack contents."); }
+  }
+}

@@ -1,7 +1,31 @@
 CREATE TABLE IF NOT EXISTS app_users (id VARCHAR(36) PRIMARY KEY, login VARCHAR(120) UNIQUE NOT NULL, password_hash VARCHAR(100) NOT NULL, role VARCHAR(20) NOT NULL, display_name VARCHAR(160) NOT NULL, promoter_id VARCHAR(36));
+CREATE TABLE IF NOT EXISTS app_initialization (name VARCHAR(80) PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS products (id VARCHAR(36) PRIMARY KEY, sku VARCHAR(80) UNIQUE NOT NULL, name VARCHAR(160) NOT NULL, category VARCHAR(120), price DECIMAL(12,2) NOT NULL, stock INT NOT NULL DEFAULT 0, status VARCHAR(30) NOT NULL DEFAULT 'Active');
+CREATE TABLE IF NOT EXISTS product_categories (id VARCHAR(36) PRIMARY KEY, name VARCHAR(120) NOT NULL);
+CREATE UNIQUE INDEX IF NOT EXISTS product_categories_name_idx ON product_categories(LOWER(name));
+ALTER TABLE products ADD COLUMN IF NOT EXISTS category_id VARCHAR(36) REFERENCES product_categories(id);
+ALTER TABLE product_categories ADD COLUMN IF NOT EXISTS price_product_id VARCHAR(36) REFERENCES products(id);
+ALTER TABLE product_categories ADD COLUMN IF NOT EXISTS minimum_quantity INT NOT NULL DEFAULT 1 CHECK (minimum_quantity BETWEEN 1 AND 1000000);
+CREATE TABLE IF NOT EXISTS product_subcategories (
+  id VARCHAR(36) PRIMARY KEY,
+  category_id VARCHAR(36) NOT NULL REFERENCES product_categories(id),
+  name VARCHAR(120) NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS product_subcategories_name_idx ON product_subcategories(category_id,LOWER(name));
+ALTER TABLE products ADD COLUMN IF NOT EXISTS subcategory_id VARCHAR(36) REFERENCES product_subcategories(id);
 ALTER TABLE products ADD COLUMN IF NOT EXISTS product_type VARCHAR(20) NOT NULL DEFAULT 'SALE';
 ALTER TABLE products ADD COLUMN IF NOT EXISTS image_url TEXT;
+ALTER TABLE products ADD COLUMN IF NOT EXISTS pricing_mode VARCHAR(20) NOT NULL DEFAULT 'FIXED' CHECK (pricing_mode IN ('FIXED','DEPENDENT'));
+ALTER TABLE products ADD COLUMN IF NOT EXISTS product_role VARCHAR(20) NOT NULL DEFAULT 'PARENT' CHECK (product_role IN ('PARENT','CHILD'));
+ALTER TABLE products ADD COLUMN IF NOT EXISTS total_quantity INT NOT NULL DEFAULT 1 CHECK (total_quantity BETWEEN 1 AND 1000000);
+CREATE TABLE IF NOT EXISTS product_pricing_options (
+  product_id VARCHAR(36) NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+  source_product_id VARCHAR(36) NOT NULL REFERENCES products(id),
+  minimum_quantity INT NOT NULL CHECK (minimum_quantity BETWEEN 1 AND 1000000),
+  PRIMARY KEY(product_id, source_product_id),
+  CHECK (product_id <> source_product_id)
+);
+CREATE INDEX IF NOT EXISTS product_pricing_options_source_idx ON product_pricing_options(source_product_id);
 CREATE TABLE IF NOT EXISTS promoters (id VARCHAR(36) PRIMARY KEY, employee_code VARCHAR(80) UNIQUE NOT NULL, name VARCHAR(160) NOT NULL, mobile VARCHAR(40), email VARCHAR(160), location VARCHAR(160), location_id VARCHAR(80), target_hours INT DEFAULT 8, status VARCHAR(30) NOT NULL DEFAULT 'Active');
 CREATE TABLE IF NOT EXISTS locations (id VARCHAR(80) PRIMARY KEY, name VARCHAR(160) NOT NULL UNIQUE);
 ALTER TABLE promoters ADD COLUMN IF NOT EXISTS latitude DECIMAL(9,6);
@@ -13,6 +37,7 @@ ALTER TABLE promoters ADD COLUMN IF NOT EXISTS shift_timezone VARCHAR(80) NOT NU
 CREATE TABLE IF NOT EXISTS product_location_stock (product_id VARCHAR(36) NOT NULL REFERENCES products(id) ON DELETE CASCADE, location_id VARCHAR(80) NOT NULL, stock INT NOT NULL DEFAULT 0 CHECK (stock >= 0), PRIMARY KEY(product_id, location_id));
 CREATE TABLE IF NOT EXISTS sales (id VARCHAR(36) PRIMARY KEY, transaction_id VARCHAR(80) UNIQUE NOT NULL, promoter_id VARCHAR(36) NOT NULL, created_at TIMESTAMP(3) WITHOUT TIME ZONE NOT NULL, total_amount DECIMAL(12,2) NOT NULL, status VARCHAR(30) NOT NULL, idempotency_key VARCHAR(120) UNIQUE);
 CREATE TABLE IF NOT EXISTS sale_items (id VARCHAR(36) PRIMARY KEY, sale_id VARCHAR(36) NOT NULL, product_id VARCHAR(36) NOT NULL, product_name VARCHAR(160) NOT NULL, sku VARCHAR(80), quantity INT NOT NULL, unit_price DECIMAL(12,2) NOT NULL, total_amount DECIMAL(12,2) NOT NULL);
+ALTER TABLE sale_items ADD COLUMN IF NOT EXISTS children_json TEXT NOT NULL DEFAULT '[]';
 CREATE TABLE IF NOT EXISTS attendance (id VARCHAR(36) PRIMARY KEY, promoter_id VARCHAR(36) NOT NULL, location VARCHAR(160), attendance_date DATE NOT NULL, arrival TIME, departure TIME, verified_minutes INT DEFAULT 0, status VARCHAR(40) NOT NULL, reason VARCHAR(300));
 CREATE TABLE IF NOT EXISTS location_events (event_id VARCHAR(36) PRIMARY KEY, promoter_id VARCHAR(36) NOT NULL, captured_at TIMESTAMP(3) WITHOUT TIME ZONE, status VARCHAR(40) NOT NULL);
 ALTER TABLE location_events ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;

@@ -45,6 +45,47 @@ Initial product inventory and sample sales/presence records are inserted once. A
 
 Access tokens are signed bearer tokens, passwords use BCrypt, and routes enforce admin/promoter roles. Use HTTPS and production-grade PostgreSQL credentials for real customer data.
 
+## Parent and child product configuration
+
+Admin product creates and edits accept `role` (`PARENT` or `CHILD`). SKUs are generated when omitted. Categories remain optional grouping metadata.
+
+Parent example:
+
+```json
+{
+  "role": "PARENT",
+  "name": "Assortment - 6 units",
+  "imageUrl": "https://example.com/assortment.jpg",
+  "totalPrice": 300,
+  "totalQuantity": 6
+}
+```
+
+Child example:
+
+```json
+{
+  "role": "CHILD",
+  "name": "Chocolate product",
+  "imageUrl": "https://example.com/chocolate.jpg",
+  "parentIds": ["parent-product-id-1", "parent-product-id-2"]
+}
+```
+
+Parents own their total price and total quantity. Each child can reference several parents through the existing mapping table, and each parent can have several children. Admin catalog responses include `parents` with current name, image, total price and total quantity; prices are read live from the parents. Child records do not own a selling price or total unit count.
+
+Updates are transactional. The API rejects self-links, duplicate links, child-as-parent links, missing parents and invalid parent prices/quantities. Active children need active parents. A parent used by children cannot be deleted or converted to a child without removing those links first. Image URLs, when supplied, must use HTTP or HTTPS.
+
+The additive migration introduces `product_role` and `total_quantity`, retains existing product IDs and sales history, and converts prior dependent-product and category-pricing relationships into parent links. A legacy parent's unit count is preserved when its old mappings agree; otherwise it starts at 1 and can be set in the parent form. Categories no longer determine pricing.
+
+Mobile catalogs now contain active parents and children, with `role`, `totalQuantity`, and `parentIds`. Access files automatically include the active children linked to the selected parents, with links restricted to those assigned parents. Previously issued access files remain valid; issue and import a new file to receive child products and pack rules.
+
+Sale items contain a priced parent with a `children` array of `{productId, quantity}` selections. Child quantities must add up to the parent's `totalQuantity` multiplied by the number of packs. Children must be linked to that parent. The sale total uses only the parent price; parent and child inventory is deducted atomically at the assigned kiosk. Pack contents are preserved in `sale_items.children_json`, sales history, offline sales exports, and imports. Imports use the links, quantities, and prices from the issued catalog snapshot. Legacy files without parent/child metadata retain their original behavior.
+
+### Category master
+
+`GET /admin/categories` and `POST /admin/categories` provide the optional shared category dropdown. Names are normalized and case-insensitive duplicates are rejected. Existing category labels are migrated to stable master IDs at startup; no category sidebar module is needed.
+
 ## Candidate access files
 
 `POST /api/v1/admin/promoters/{id}/access-file` accepts `{password, productIds}` for an active candidate with a location and selected active products. It registers the assignment in `issued_access` and returns encrypted envelope fields used by the administrator website's CSV download: AES-256-GCM, PBKDF2-HMAC-SHA256, 210000 iterations, 16-byte salt, and 12-byte nonce. The password is not stored. The payload includes the candidate profile, catalog, issue ID, and acknowledged sale IDs. This endpoint is admin-only.

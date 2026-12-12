@@ -6,11 +6,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.junit.jupiter.SpringJUnitConfig;
@@ -45,9 +43,9 @@ class SalesImportTest {
   @org.springframework.beans.factory.annotation.Autowired ObjectMapper mapper;
   String accessId;
 
-  @BeforeEach void reset() {
+  @BeforeEach void reset() throws Exception {
     database.execute("DROP ALL OBJECTS");
-    new ResourceDatabasePopulator(new ClassPathResource("schema.sql")).execute(source);
+    TestDatabaseSchema.populate(source);
     database.update("INSERT INTO promoters(id,employee_code,name,mobile,email,location,location_id,target_hours,status) VALUES('promoter','EMP001','Test Candidate',NULL,NULL,'Kiosk','location',8,'Active')");
     database.update("INSERT INTO products(id,sku,name,category,price,stock,status,product_type) VALUES('product','SKU','Admin product','Accessories',12.5,10,'Active','SALE')");
     database.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('product','location',10)");
