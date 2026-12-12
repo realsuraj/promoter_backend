@@ -11,7 +11,7 @@ CREATE USER kiosk_app WITH PASSWORD 'root';
 CREATE DATABASE kiosk OWNER kiosk_app;
 ```
 
-The service runs the PostgreSQL-compatible `schema.sql` at startup and stores operational data in the `kiosk` database.
+The service runs the PostgreSQL-compatible `schema.sql` at startup and stores operational data in the `kiosk` database. Set `JWT_SECRET` to a random value of at least 32 characters and configure `ADMIN_USERNAME` plus an `ADMIN_PASSWORD` of at least 12 characters for the initial admin. The service refuses to start with a missing or weak JWT secret. Previously seeded admin accounts using `admin` / `demo1234` or `suraj` / `root` are removed at startup; other configured admin accounts are preserved.
 
 Kiosk locations are stored in a shared `locations` master table. Admin promoter assignments and product stock reference its location IDs; existing promoter locations and stock are normalized into the master list at startup.
 
@@ -25,12 +25,16 @@ Kiosk locations are stored in a shared `locations` master table. Admin promoter 
 ./mvnw spring-boot:run
 ```
 
-The API listens on `http://localhost:8080/api/v1`. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to override the local PostgreSQL connection. Set a strong `JWT_SECRET` before deploying.
+The API listens on `http://localhost:8080/api/v1`. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to override the local PostgreSQL connection. Configure the secret and initial admin before starting. For example, in PowerShell:
 
-Seed accounts:
+```powershell
+$env:JWT_SECRET = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
+$env:ADMIN_USERNAME = "your-admin-login"
+$env:ADMIN_PASSWORD = "use-a-unique-password-of-12-or-more-characters"
+```
 
-- Admin: `suraj` / `root`
-- Admin: `admin` / `demo1234`
+Development promoter sample accounts:
+
 - Promoter: `EMP001` / `demo1234`
 - Promoter: `EMP002` / `demo1234`
 
@@ -43,7 +47,7 @@ Initial product inventory and sample sales/presence records are inserted once. A
 - Promoter: profile, dashboard, sales, products, attendance today/history, targets, location status/events
 - `POST /sales` checks active products and stock, deducts inventory, and honors `Idempotency-Key`
 
-Access tokens are signed bearer tokens, passwords use BCrypt, and routes enforce admin/promoter roles. Use HTTPS and production-grade PostgreSQL credentials for real customer data.
+Access tokens are signed bearer tokens with a 15-minute lifetime. Refresh tokens are random, rotated on use, stored as hashes, and revoked at logout or password change. Every request checks the active database session and current user role; inactive promoters cannot use their accounts. Passwords use BCrypt, admin setup requires an explicit environment password, and routes enforce admin/promoter roles. Use HTTPS and production-grade PostgreSQL credentials for real customer data.
 
 ## Parent and child product configuration
 

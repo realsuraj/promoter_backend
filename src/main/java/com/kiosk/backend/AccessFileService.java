@@ -50,7 +50,7 @@ class AccessFileService {
     String accessId = UUID.randomUUID().toString();
     Map<String, Object> payload = Map.of("format", "kiosk-candidate-access", "version", 1, "accessId", accessId,
         "issuedAtUtc", Instant.now().toString(), "profile", profile, "products", products,
-        "acknowledgedSales", database.queryForList("SELECT idempotency_key AS \"saleId\",status FROM sales WHERE promoter_id=? AND idempotency_key IS NOT NULL", promoterId));
+        "acknowledgedSales", database.queryForList("SELECT idempotency_key AS \"saleId\",status FROM sales WHERE promoter_id=? AND idempotency_key IS NOT NULL AND deleted_at IS NULL", promoterId));
     try {
       byte[] salt = new byte[16];
       byte[] nonce = new byte[12];

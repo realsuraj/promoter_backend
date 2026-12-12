@@ -60,7 +60,7 @@ final class PackSalesService {
       db.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?",entry.getKey(),entry.getKey());
     }
     String saleId=UUID.randomUUID().toString(), transactionId="SALE-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();
-    db.update("INSERT INTO sales VALUES(?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key);
+    db.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key,location);
     for (var item : resolved) db.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)",
         UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),item.get("totalAmount"),json(item.get("children")));
     return Map.of("transactionId",transactionId,"totalAmount",total,"status","CONFIRMED");

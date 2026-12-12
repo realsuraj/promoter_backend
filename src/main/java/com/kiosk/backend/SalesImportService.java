@@ -83,7 +83,7 @@ class SalesImportService {
         }
       }
       String saleId = id();
-      database.update("INSERT INTO sales VALUES(?,?,?,?,?,?,?)", saleId, "IMP-" + id(), grant.promoterId(), created, total, status.equals("PENDING") ? "CONFIRMED" : status, key);
+      database.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)", saleId, "IMP-" + id(), grant.promoterId(), created, total, status.equals("PENDING") ? "CONFIRMED" : status, key, saleLocation);
       for (var item : items) database.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), item.price().multiply(BigDecimal.valueOf(item.quantity())),stringify(item.children()));
       database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, saleId);
       salesAdded++;
