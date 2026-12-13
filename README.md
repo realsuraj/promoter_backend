@@ -7,13 +7,14 @@ Spring Boot 3 service for the Flutter promoter app and React kiosk admin. Java 1
 Create the database and application user in PostgreSQL:
 
 ```sql
-CREATE USER kiosk_app WITH PASSWORD 'root';
+CREATE USER kiosk_app;
+\password kiosk_app
 CREATE DATABASE kiosk OWNER kiosk_app;
 ```
 
-The service runs the PostgreSQL-compatible `schema.sql` at startup and stores operational data in the `kiosk` database. Set `JWT_SECRET` to a random value of at least 32 characters and configure `ADMIN_USERNAME` plus an `ADMIN_PASSWORD` of at least 12 characters for the initial admin. The service refuses to start with a missing or weak JWT secret. Previously seeded admin accounts using `admin` / `demo1234` or `suraj` / `root` are removed at startup; other configured admin accounts are preserved.
+Flyway initializes an empty PostgreSQL database from `src/main/resources/db/migration/V1__kiosk.sql`. New changes belong in additional numbered migrations. The application does not seed business records or reset existing accounts. Set `DATABASE_PASSWORD` to the password assigned above and use a random `JWT_SECRET` of at least 32 characters. On the first start, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` (at least 12 characters) to create the initial administrator.
 
-Kiosk locations are stored in a shared `locations` master table. Admin promoter assignments and product stock reference its location IDs; existing promoter locations and stock are normalized into the master list at startup.
+An older pre-Flyway installation must be migrated before startup. Never baseline a legacy schema directly. The local December 2026 reset restored only the catalog, inventory, locations and promoters, retained existing login accounts separately and registered the resulting V1 schema. Previous offline assignments were cleared. Issue new access files before collecting offline sales.
 
 ## Start locally
 
@@ -33,12 +34,22 @@ $env:ADMIN_USERNAME = "your-admin-login"
 $env:ADMIN_PASSWORD = "use-a-unique-password-of-12-or-more-characters"
 ```
 
-Development promoter sample accounts:
+New promoters sign in with their employee code. Admins supply an `initialPassword` of at least 12 characters and up to 72 UTF-8 bytes when creating a promoter. Changing the employee code also changes the login.
 
-- Promoter: `EMP001` / `demo1234`
-- Promoter: `EMP002` / `demo1234`
+## Data model and recovery
 
-Initial product inventory and sample sales/presence records are inserted once. Admin-created promoter accounts use their employee ID and initial password `demo1234`.
+- `promoter_details` joins each promoter to the current location name. Only physical kiosks are assignable. V2 removes the retired unassigned location and its balances and prevents it from being recreated.
+- `product_location_stock` is the only stock ledger. A missing balance reads as zero. Quantities are whole numbers. Locations with stock or sales history cannot be deleted. Reconcile stock before deleting an unused kiosk.
+- `product_parents` links child products to their packs. Category names, pack prices, unit counts and aggregate stock are read from their owning records.
+- `sale_items` retains historical names, prices and pack contents. Line totals are calculated from quantity and unit price. `imported_sales` prevents repeated deductions. Access snapshots and presence reports preserve the assignment at issue time.
+
+To restore a **V1 master-data-only archive**, start the API against a new empty database with `--spring.flyway.target=1`, then stop it. Run the command below against the new database, using a role with insert access. The restore runs in one transaction. Remove the target override on the next start to apply V2, which removes any archived unassigned balances. Keep archives private because promoter contact information is included.
+
+```sh
+pg_restore --single-transaction --no-owner --dbname=kiosk_restore kiosk-master-data.dump
+```
+
+Verify the product count, parent links, stock by location and promoter assignments before connecting clients. This archive excludes logins, sessions, activity and issued files. Provision accounts separately for a standalone recovery.
 
 ## API surface
 
@@ -80,15 +91,13 @@ Parents own their total price and total quantity. Each child can reference sever
 
 Updates are transactional. The API rejects self-links, duplicate links, child-as-parent links, missing parents and invalid parent prices/quantities. Active children need active parents. A parent used by children cannot be deleted or converted to a child without removing those links first. Image URLs, when supplied, must use HTTP or HTTPS.
 
-The additive migration introduces `product_role` and `total_quantity`, retains existing product IDs and sales history, and converts prior dependent-product and category-pricing relationships into parent links. A legacy parent's unit count is preserved when its old mappings agree; otherwise it starts at 1 and can be set in the parent form. Categories no longer determine pricing.
-
-Mobile catalogs now contain active parents and children, with `role`, `totalQuantity`, and `parentIds`. Access files automatically include the active children linked to the selected parents, with links restricted to those assigned parents. Previously issued access files remain valid; issue and import a new file to receive child products and pack rules.
+Mobile catalogs now contain active parents and children, with `role`, `totalQuantity`, and `parentIds`. Access files automatically include the active children linked to the selected parents, with links restricted to those assigned parents. A file is valid for import only while its issued assignment exists.
 
 Sale items contain a priced parent with a `children` array of `{productId, quantity}` selections. Child quantities must add up to the parent's `totalQuantity` multiplied by the number of packs. Children must be linked to that parent. The sale total uses only the parent price; parent and child inventory is deducted atomically at the assigned kiosk. Pack contents are preserved in `sale_items.children_json`, sales history, offline sales exports, and imports. Imports use the links, quantities, and prices from the issued catalog snapshot. Legacy files without parent/child metadata retain their original behavior.
 
 ### Category master
 
-`GET /admin/categories` and `POST /admin/categories` provide the optional shared category dropdown. Names are normalized and case-insensitive duplicates are rejected. Existing category labels are migrated to stable master IDs at startup; no category sidebar module is needed.
+`GET /admin/categories` and `POST /admin/categories` provide the optional shared category dropdown. Names are normalized and case-insensitive duplicates are rejected. Products store the master ID. Responses include the current category name.
 
 ## Candidate access files
 
@@ -102,4 +111,4 @@ Each offline record must reference a registered access-file ID and its candidate
 
 Manual presence is saved in `presence_reports`. Duplicate check-ins are skipped; an open check-in can receive its checkout on a later import. Conflicting dates or assignments are rejected. The mobile app records precise GPS samples every 15 minutes during an assigned shift and keeps them in its offline queue for CSV export. `location_events` stores each sample's timestamp, coordinates, accuracy, kiosk distance, device, sequence, and verification status. `GET /admin/attendance` includes individual GPS samples, with only in-geofence samples counting toward verified time; samples imported without a registered access file are stored as unverified. The entire sales/presence import is transactional.
 
-Restart the backend after updating so `schema.sql` creates the import mapping tables. Run regression tests with `.\mvnw.cmd test` on Windows or `./mvnw test` on macOS/Linux.
+Run regression tests with `.\mvnw.cmd test` on Windows or `./mvnw test` on macOS/Linux.

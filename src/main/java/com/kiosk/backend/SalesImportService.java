@@ -68,7 +68,7 @@ class SalesImportService {
         if (!grant.promoterId().equals(match.get("promoter_id"))) throw invalid("Sale belongs to a different candidate.");
         String matchedId = match.get("id").toString();
         verifyItems(matchedId, items);
-        if (priorImport == null) database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, matchedId);
+        if (priorImport == null) database.update("INSERT INTO imported_sales(owner_id,source_sale_id,sale_id) VALUES(?,?,?)", grant.promoterId(), key, matchedId);
         salesSkipped++;
         continue;
       }
@@ -79,13 +79,12 @@ class SalesImportService {
         for (var entry : PackContents.stockQuantities(stockItems).entrySet()) {
           if (database.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),saleLocation,entry.getValue())!=1)
             throw invalid("Insufficient stock for " + grant.products().get(entry.getKey()).path("name").asText() + ". No changes were saved.");
-          database.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?",entry.getKey(),entry.getKey());
         }
       }
       String saleId = id();
       database.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)", saleId, "IMP-" + id(), grant.promoterId(), created, total, status.equals("PENDING") ? "CONFIRMED" : status, key, saleLocation);
-      for (var item : items) database.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), item.price().multiply(BigDecimal.valueOf(item.quantity())),stringify(item.children()));
-      database.update("INSERT INTO imported_sales VALUES(?,?,?)", grant.promoterId(), key, saleId);
+      for (var item : items) database.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,children_json) VALUES(?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), stringify(item.children()));
+      database.update("INSERT INTO imported_sales(owner_id,source_sale_id,sale_id) VALUES(?,?,?)", grant.promoterId(), key, saleId);
       salesAdded++;
     }
     for (var row : backup.get("kiosk_export_presence")) {
@@ -99,9 +98,9 @@ class SalesImportService {
       LocalDateTime end = presence.path("checkedOutAtUtc").isNull() || presence.path("checkedOutAtUtc").isMissingNode()
           ? null : timestamp(presence.path("checkedOutAtUtc").asText());
       if (end != null && end.isBefore(start)) throw invalid("Checkout cannot precede check-in.");
-      var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE owner_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
+      var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE promoter_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
       if (existing.isEmpty()) {
-        database.update("INSERT INTO presence_reports VALUES(?,?,?,?,?,?,?,?,?)", id(), grant.promoterId(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
+        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at) VALUES(?,?,?,?,?,?,?,?)", id(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
             required(grant.profile().path("locationName").asText(), "location name", 160), start, end);
         presenceAdded++;
       } else {

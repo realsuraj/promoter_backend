@@ -37,14 +37,10 @@ class AccessFileService {
     if (productIds == null || productIds.isEmpty() || new HashSet<>(productIds).size() != productIds.size()) {
       throw new IllegalArgumentException("Select at least one product, without duplicates.");
     }
-    var profiles = database.queryForList("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\" FROM promoters WHERE id=? AND status='Active'", promoterId);
+    var profiles = database.queryForList("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\" FROM promoter_details WHERE id=? AND status='Active'", promoterId);
     if (profiles.isEmpty()) throw new IllegalArgumentException("Choose an active candidate.");
     Map<String, Object> profile = new HashMap<>(profiles.get(0));
     if (Objects.toString(profile.get("locationName"), "").isBlank()) throw new IllegalArgumentException("Assign the candidate a kiosk/location before exporting.");
-    if (profile.get("locationId") == null) {
-      profile.put("locationId", "promoter-" + promoterId);
-      database.update("UPDATE promoters SET location_id=? WHERE id=?", profile.get("locationId"), promoterId);
-    }
     profile.putAll(Map.of("shiftId", "day", "shiftName", "Assigned shift", "graceMinutes", 10, "trackingAuthorized", false, "serverTime", Instant.now().toString()));
     List<Map<String, Object>> products = new ProductPricingService(database).mobileCatalog(profile.get("locationId").toString(), productIds);
     String accessId = UUID.randomUUID().toString();
@@ -72,7 +68,7 @@ class AccessFileService {
       } finally {
         Arrays.fill(key, (byte) 0);
       }
-      database.update("INSERT INTO issued_access VALUES(?,?,?,?,?)", accessId, promoterId, LocalDateTime.now(ZoneOffset.UTC), mapper.writeValueAsString(profile), mapper.writeValueAsString(products));
+      database.update("INSERT INTO issued_access(id,promoter_id,issued_at,profile_json,products_json) VALUES(?,?,?,?,?)", accessId, promoterId, LocalDateTime.now(ZoneOffset.UTC), mapper.writeValueAsString(profile), mapper.writeValueAsString(products));
       Base64.Encoder encoder = Base64.getEncoder();
       return Map.of("format", "kiosk-access", "version", 1, "kdf", "PBKDF2-SHA256", "iterations", 210000,
           "salt", encoder.encodeToString(salt), "nonce", encoder.encodeToString(nonce), "ciphertext", encoder.encodeToString(encrypted));

@@ -41,7 +41,7 @@ class LocationEvidenceService {
     Instant capturedInstant = capturedAt.toInstant(ZoneOffset.UTC);
     if (capturedInstant.isAfter(Instant.now().plus(MAX_FUTURE_SKEW))) throw invalid("Location sample time is in the future.");
 
-    Map<String, Object> promoter = one("SELECT location_id,location,latitude,longitude,geofence_radius_meters AS \"radius\",CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoters WHERE id=?", promoterId);
+    Map<String, Object> promoter = one("SELECT latitude,longitude,geofence_radius_meters AS \"radius\",CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoters WHERE id=?", promoterId);
     String status;
     Double distance = null;
     if (mocked) status = "MOCK_LOCATION";
@@ -86,7 +86,7 @@ class LocationEvidenceService {
 
   List<Map<String, Object>> adminRecords() {
     var records = new ArrayList<Map<String, Object>>();
-    for (var row : database.queryForList("SELECT e.event_id,e.promoter_id,p.name AS promoter,p.location,p.shift_timezone AS \"timezone\",CAST(p.shift_starts_at AS TEXT) AS \"shiftStart\",CAST(p.shift_ends_at AS TEXT) AS \"shiftEnd\",e.captured_at,e.latitude,e.longitude,e.accuracy_meters,e.distance_meters,e.status,e.source,e.device_id,e.sequence_number FROM location_events e JOIN promoters p ON p.id=e.promoter_id WHERE e.captured_at IS NOT NULL ORDER BY e.captured_at DESC")) {
+    for (var row : database.queryForList("SELECT e.event_id,e.promoter_id,p.name AS promoter,p.location,p.shift_timezone AS \"timezone\",CAST(p.shift_starts_at AS TEXT) AS \"shiftStart\",CAST(p.shift_ends_at AS TEXT) AS \"shiftEnd\",e.captured_at,e.latitude,e.longitude,e.accuracy_meters,e.distance_meters,e.status,e.source,e.device_id,e.sequence_number FROM location_events e JOIN promoter_details p ON p.id=e.promoter_id WHERE e.captured_at IS NOT NULL ORDER BY e.captured_at DESC")) {
       LocalDateTime captured = timestampValue(row.get("captured_at"));
       Map<String, Object> record = new HashMap<>();
       record.put("id", "gps-" + row.get("event_id"));

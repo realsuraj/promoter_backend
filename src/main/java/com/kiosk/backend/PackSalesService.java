@@ -15,13 +15,30 @@ final class PackSalesService {
   private final ObjectMapper mapper = new ObjectMapper();
   PackSalesService(JdbcTemplate db) { this.db = db; }
 
+  private static final String HISTORY = """
+      SELECT i.sale_id,i.product_id AS "productId",i.product_name AS "productName",i.sku,i.quantity,
+             i.unit_price AS "unitPrice",i.quantity*i.unit_price AS "totalAmount",i.children_json
+      FROM sale_items i
+      """;
+
   List<Map<String,Object>> historyItems(String saleId) {
-    var items = db.queryForList("SELECT product_id AS \"productId\",product_name AS \"productName\",sku,quantity,unit_price AS \"unitPrice\",total_amount AS \"totalAmount\",children_json FROM sale_items WHERE sale_id=?",saleId);
+    return groupItems(db.queryForList(HISTORY + " WHERE i.sale_id=?",saleId)).getOrDefault(saleId,List.of());
+  }
+
+  Map<String,List<Map<String,Object>>> visibleItems(String promoterId) {
+    String query = HISTORY + " JOIN sales s ON s.id=i.sale_id WHERE s.deleted_at IS NULL";
+    return groupItems(promoterId == null ? db.queryForList(query)
+        : db.queryForList(query+" AND s.promoter_id=?",promoterId));
+  }
+
+  private Map<String,List<Map<String,Object>>> groupItems(List<Map<String,Object>> items) {
+    var result = new HashMap<String,List<Map<String,Object>>>();
     for (var item : items) {
       try { item.put("children",mapper.readValue(Objects.toString(item.remove("children_json"),"[]"),List.class)); }
       catch (JsonProcessingException error) { throw new IllegalStateException("Invalid stored pack contents.",error); }
+      result.computeIfAbsent(item.remove("sale_id").toString(), key -> new ArrayList<>()).add(item);
     }
-    return items;
+    return result;
   }
 
   Map<String,Object> create(String promoterId, String key, Map<String,Object> body) {
@@ -57,12 +74,11 @@ final class PackSalesService {
     for (var entry : PackContents.stockQuantities(resolved).entrySet()) {
       if (db.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),location,entry.getValue())!=1)
         throw new ResponseStatusException(HttpStatus.CONFLICT,"Insufficient stock for " + catalog.get(entry.getKey()).get("name") + " at this kiosk.");
-      db.update("UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_location_stock WHERE product_id=?) WHERE id=?",entry.getKey(),entry.getKey());
     }
     String saleId=UUID.randomUUID().toString(), transactionId="SALE-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();
     db.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key,location);
-    for (var item : resolved) db.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,total_amount,children_json) VALUES(?,?,?,?,?,?,?,?,?)",
-        UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),item.get("totalAmount"),json(item.get("children")));
+    for (var item : resolved) db.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,children_json) VALUES(?,?,?,?,?,?,?,?)",
+        UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),json(item.get("children")));
     return Map.of("transactionId",transactionId,"totalAmount",total,"status","CONFIRMED");
   }
   private String json(Object value) {

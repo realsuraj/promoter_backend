@@ -46,8 +46,9 @@ class SalesImportTest {
   @BeforeEach void reset() throws Exception {
     database.execute("DROP ALL OBJECTS");
     TestDatabaseSchema.populate(source);
-    database.update("INSERT INTO promoters(id,employee_code,name,mobile,email,location,location_id,target_hours,status) VALUES('promoter','EMP001','Test Candidate',NULL,NULL,'Kiosk','location',8,'Active')");
-    database.update("INSERT INTO products(id,sku,name,category,price,stock,status,product_type) VALUES('product','SKU','Admin product','Accessories',12.5,10,'Active','SALE')");
+    database.update("INSERT INTO locations(id,name) VALUES('location','Kiosk')");
+    database.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('promoter','EMP001','Test Candidate','location')");
+    database.update("INSERT INTO products(id,sku,name,price) VALUES('product','SKU','Admin product',12.5)");
     database.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('product','location',10)");
     access.issue("promoter", "fixture-password", List.of("product"));
     accessId = database.queryForObject("SELECT id FROM issued_access", String.class);
@@ -73,16 +74,43 @@ class SalesImportTest {
     assertThrows(IllegalArgumentException.class, () -> access.issue("promoter", "password1", List.of("product")));
   }
 
-  @Test void promotersAtSameKioskShareCanonicalLocationAndStock() {
-    database.update("INSERT INTO promoters(id,employee_code,name,location,location_id,target_hours,status) VALUES('promoter-2','EMP002','Second Candidate','Kiosk','promoter-2',8,'Active')");
-    database.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('product','promoter-2',5)");
+  @Test void promotersShareOneBalanceAndFollowLocationRenames() {
+    database.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('second','EMP002','Second','location')");
+    database.update("UPDATE locations SET name='Renamed' WHERE id='location'");
+    assertEquals(2, database.queryForObject("SELECT COUNT(*) FROM promoter_details WHERE location='Renamed'", Integer.class));
+    assertEquals(1, count("product_location_stock"));
+    assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+        () -> database.update("UPDATE promoters SET location_id='missing'"));
+    assertThrows(org.springframework.dao.DataIntegrityViolationException.class,
+        () -> database.update("UPDATE product_location_stock SET stock=-1"));
+  }
 
-    KioskApplication.canonicalizePromoterLocations(database);
+  @Test void locationDeletionProtectsStockWithoutCreatingAnUnassignedBucket() {
+    var request = new MockHttpServletRequest();
+    request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
+    var controller = new ApiController(database, null, null, new LocationEvidenceService(database));
+    var error = assertThrows(ResponseStatusException.class, () -> controller.deleteLocation(request,"location"));
+    assertEquals(409, error.getStatusCode().value());
+    assertEquals(10, stock());
+    assertEquals(1, count("locations"));
+    database.update("UPDATE product_location_stock SET stock=0");
+    controller.deleteLocation(request,"location");
+    assertEquals(0, count("locations"));
+    assertEquals(0, count("product_location_stock"));
+    assertNull(database.queryForObject("SELECT location_id FROM promoters WHERE id='promoter'",String.class));
+    assertThrows(org.springframework.dao.DataIntegrityViolationException.class, () ->
+        database.update("INSERT INTO locations(id,name) VALUES('__unassigned__','Unassigned')"));
+  }
 
-    assertEquals("kiosk", database.queryForObject("SELECT location_id FROM promoters WHERE id='promoter'", String.class));
-    assertEquals("kiosk", database.queryForObject("SELECT location_id FROM promoters WHERE id='promoter-2'", String.class));
-    assertEquals(15, database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='product' AND location_id='kiosk'", Integer.class));
-    assertEquals(15, database.queryForObject("SELECT stock FROM products WHERE id='product'", Integer.class));
+  @Test void onlineSaleDeductsOnceAndDerivesLineTotals() {
+    var sales = new PackSalesService(database);
+    var payload = Map.<String,Object>of("items",List.of(Map.of("productId","product","quantity",2)));
+    sales.create("promoter","sale-key",payload);
+    sales.create("promoter","sale-key",payload);
+    assertEquals(8, stock());
+    assertEquals(1, count("sales"));
+    var items = sales.historyItems(database.queryForObject("SELECT id FROM sales",String.class));
+    assertEquals("25.00",items.get(0).get("totalAmount").toString());
   }
 
   @Test void importMatchesAssignedProductsWithoutCreatingProductsOrProfiles() {
@@ -178,7 +206,7 @@ class SalesImportTest {
   }
 
   private MockMultipartFile file(String sql) { return new MockMultipartFile("files", "return.sql", "application/sql", sql.getBytes(StandardCharsets.UTF_8)); }
-  private int stock() { return database.queryForObject("SELECT stock FROM products WHERE id='product'", Integer.class); }
+  private int stock() { return database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='product'", Integer.class); }
   private int count(String table) { return database.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
   private Map<String, List<Map<String, String>>> backup() {
     var sale = new HashMap<>(Map.of("owner_id", "promoter", "access_id", accessId, "sale_id", "local-sale", "created_at_utc", "2026-12-11T09:00:00Z", "status", "PENDING", "items_json", "[{\"productId\":\"product\",\"quantity\":2,\"unitPrice\":12.5}]"));
