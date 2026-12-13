@@ -15,8 +15,9 @@ class AdminSessionController {
   static final String COOKIE = "kiosk_admin_session";
   static final String COOKIE_PATH = "/api/v1/auth/admin";
   private final TokenService tokens;
+  private final AuditEvents audit;
 
-  AdminSessionController(TokenService tokens) { this.tokens = tokens; }
+  AdminSessionController(TokenService tokens, AuditEvents audit) { this.tokens = tokens; this.audit = audit; }
 
   @Transactional
   @PostMapping(value="/login", consumes=MediaType.APPLICATION_JSON_VALUE)
@@ -27,6 +28,10 @@ class AdminSessionController {
     var result = tokens.login(body.getOrDefault("username",body.get("login")),body.get("password"));
     requireAdmin(result);
     tokens.logout(previous);
+    var user = (Map<?,?>) result.get("user");
+    var actor = new Principal(user.get("id").toString(),user.get("login").toString(),user.get("role").toString(),
+        user.get("name").toString(),null);
+    audit.record(actor,AuditEvents.Action.SIGN_IN,AuditEvents.Resource.ADMIN,actor.id(),actor.name(),Map.of());
     return issue(request,response,result);
   }
 

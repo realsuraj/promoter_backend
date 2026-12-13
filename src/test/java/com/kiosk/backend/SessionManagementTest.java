@@ -1,5 +1,7 @@
 package com.kiosk.backend;
 
+import static org.mockito.Mockito.mock;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.*;
@@ -34,8 +36,8 @@ class SessionManagementTest {
     encoder = new BCryptPasswordEncoder();
     db.update("INSERT INTO app_users(id,login,password_hash,role,display_name) VALUES('admin','admin',?,'ADMIN','Admin')",encoder.encode(PASSWORD));
     tokens = new TokenService(SECRET,db,encoder);
-    mvc = MockMvcBuilders.standaloneSetup(new AdminSessionController(tokens),
-        new ApiController(db,tokens,encoder,new LocationEvidenceService(db))).addFilters(new AuthFilter(tokens)).build();
+    mvc = MockMvcBuilders.standaloneSetup(new AdminSessionController(tokens,mock(AuditEvents.class)),
+        new ApiController(db,tokens,encoder,new LocationEvidenceService(db),mock(AuditEvents.class))).addFilters(new AuthFilter(tokens)).build();
   }
 
   @Test void signingKeySurvivesReloadAndExplicitKeysAreRespected() throws Exception {

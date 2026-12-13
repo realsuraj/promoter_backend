@@ -1,5 +1,7 @@
 package com.kiosk.backend;
 
+import static org.mockito.Mockito.mock;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
@@ -88,7 +90,7 @@ class SalesImportTest {
   @Test void locationDeletionProtectsStockWithoutCreatingAnUnassignedBucket() {
     var request = new MockHttpServletRequest();
     request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
-    var controller = new ApiController(database, null, null, new LocationEvidenceService(database));
+    var controller = new ApiController(database, null, null, new LocationEvidenceService(database), mock(AuditEvents.class));
     var error = assertThrows(ResponseStatusException.class, () -> controller.deleteLocation(request,"location"));
     assertEquals(409, error.getStatusCode().value());
     assertEquals(10, stock());
@@ -125,6 +127,27 @@ class SalesImportTest {
     assertEquals("25.00", database.queryForObject("SELECT total_amount FROM sales", java.math.BigDecimal.class).toString());
   }
 
+  @Test void adminSalesListShowsThePromotersAssignedLocation() {
+    service.importBackup(backup());
+    database.update("INSERT INTO locations(id,name) VALUES('other','Other Kiosk')");
+    database.update("UPDATE promoters SET location_id='other' WHERE id='promoter'");
+    var request = new MockHttpServletRequest();
+    request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
+    var controller = new ApiController(database, null, null, new LocationEvidenceService(database), mock(AuditEvents.class));
+
+    var sale = controller.sales(request).get(0);
+    assertEquals("Other Kiosk", sale.get("location"));
+    assertEquals("location", sale.get("locationId"));
+
+    database.update("UPDATE sales SET location_id=NULL");
+    assertEquals("Other Kiosk", controller.sales(request).get(0).get("location"));
+
+    database.update("UPDATE promoters SET location_id=NULL WHERE id='promoter'");
+    var sales = controller.sales(request);
+    assertEquals(1, sales.size());
+    assertNull(sales.get(0).get("location"));
+  }
+
   @Test void rejectsUnissuedFilesUnassignedProductsAndAlteredPrices() {
     var backup = backup();
     backup.get("kiosk_export_sales").get(0).put("access_id", "unknown");
@@ -159,7 +182,7 @@ class SalesImportTest {
     assertEquals(1, count("presence_reports"));
     var request = new MockHttpServletRequest();
     request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
-    var records = new ApiController(database, null, null, new LocationEvidenceService(database)).adminPresence(request,java.time.LocalDate.of(2026,12,11),java.time.LocalDate.of(2026,12,11),"promoter");
+    var records = new ApiController(database, null, null, new LocationEvidenceService(database), mock(AuditEvents.class)).adminPresence(request,java.time.LocalDate.of(2026,12,11),java.time.LocalDate.of(2026,12,11),"promoter");
     assertEquals("REPORTED_UNVERIFIED", records.get(0).get("status"));
     assertEquals(0, records.get(0).get("verifiedMinutes"));
     assertEquals(60L, records.get(0).get("reportedMinutes"));
@@ -221,8 +244,8 @@ class SalesImportTest {
   @Test void onlyAdministratorsCanIssueAccessFilesAndImportReturns() {
     var request = new MockHttpServletRequest();
     request.setAttribute("principal", new Principal("user", "EMP001", "PROMOTER", "Candidate", "promoter"));
-    assertThrows(ResponseStatusException.class, () -> new AccessFileController(access).issue(request, "promoter", new AccessFileController.IssueRequest("password1", List.of("product"))));
-    assertThrows(ResponseStatusException.class, () -> new SalesImportController(service).importSales(request, List.of()));
+    assertThrows(ResponseStatusException.class, () -> new AccessFileController(access, mock(AuditEvents.class)).issue(request, "promoter", new AccessFileController.IssueRequest("password1", List.of("product"))));
+    assertThrows(ResponseStatusException.class, () -> new SalesImportController(service, mock(AuditEvents.class)).importSales(request, List.of()));
   }
 
   @Test void readerAcceptsOnlySalesAndPresenceAndNeverExecutesSql() throws Exception {

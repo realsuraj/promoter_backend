@@ -53,12 +53,14 @@ class CategoryMasterService {
 @RequestMapping("/api/v1/admin/categories")
 class CategoryMasterController {
   private final CategoryMasterService categories;
+  private final AuditEvents audit;
 
-  CategoryMasterController(CategoryMasterService categories) { this.categories = categories; }
+  CategoryMasterController(CategoryMasterService categories, AuditEvents audit) { this.categories = categories; this.audit = audit; }
 
-  private void requireAdmin(HttpServletRequest request) {
+  private Principal requireAdmin(HttpServletRequest request) {
     if (!(request.getAttribute("principal") instanceof Principal principal) || !AccessRoles.isAdmin(principal.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
+    return principal;
   }
 
   @GetMapping
@@ -67,9 +69,13 @@ class CategoryMasterController {
     return categories.list();
   }
 
-  @PostMapping
+  @Transactional @PostMapping
   Map<String, Object> create(HttpServletRequest request, @RequestBody Map<String, Object> body) {
-    requireAdmin(request);
-    return categories.create(Objects.toString(body.get("name"), ""));
+    Principal actor = requireAdmin(request);
+    var category = categories.create(Objects.toString(body.get("name"), ""));
+    String name = category.get("name").toString();
+    audit.change(actor, AuditEvents.Action.CREATE, AuditEvents.Resource.CATEGORY, category.get("id").toString(), name,
+        Map.of(), Map.of("name", name), Map.of());
+    return category;
   }
 }

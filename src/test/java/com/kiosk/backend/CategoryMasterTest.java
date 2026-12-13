@@ -29,8 +29,8 @@ class CategoryMasterTest {
     TestDatabaseSchema.populate(source);
     // Include the generic /admin/{resource} handler that produced the old 404/405 errors.
     mvc = MockMvcBuilders.standaloneSetup(
-        new CategoryMasterController(new CategoryMasterService(database)),
-        new ApiController(database, mock(TokenService.class), null, mock(LocationEvidenceService.class)))
+        new CategoryMasterController(new CategoryMasterService(database), mock(AuditEvents.class)),
+        new ApiController(database, mock(TokenService.class), null, mock(LocationEvidenceService.class), mock(AuditEvents.class)))
         .build();
   }
 

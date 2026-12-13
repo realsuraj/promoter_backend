@@ -16,17 +16,20 @@ import java.util.*;
 class AdminManagementController {
   private final JdbcTemplate database;
   private final BCryptPasswordEncoder encoder;
+  private final AuditEvents audit;
 
-  AdminManagementController(JdbcTemplate database,BCryptPasswordEncoder encoder) {
+  AdminManagementController(JdbcTemplate database,BCryptPasswordEncoder encoder,AuditEvents audit) {
     this.database=database;
     this.encoder=encoder;
+    this.audit=audit;
   }
 
   record CreateAdmin(String login,String name,String password) {}
 
-  private void requireSuperAdmin(HttpServletRequest request) {
+  private Principal requireSuperAdmin(HttpServletRequest request) {
     if (!(request.getAttribute("principal") instanceof Principal user) || !"SUPER_ADMIN".equals(user.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Only the super admin can manage administrators.");
+    return user;
   }
 
   @GetMapping
@@ -41,7 +44,7 @@ class AdminManagementController {
   @Transactional
   @PostMapping
   Map<String,Object> create(HttpServletRequest request,@RequestBody CreateAdmin body) {
-    requireSuperAdmin(request);
+    Principal actor = requireSuperAdmin(request);
     String login=Objects.toString(body.login(),"").trim();
     String name=Objects.toString(body.name(),"").trim();
     String password=Objects.toString(body.password(),"");
@@ -60,6 +63,8 @@ class AdminManagementController {
     } catch (DuplicateKeyException conflict) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This username already exists.");
     }
+    var fields = Map.<String,Object>of("login",login,"name",name,"role","ADMIN");
+    audit.change(actor,AuditEvents.Action.CREATE,AuditEvents.Resource.ADMIN,id,name,Map.of(),fields,Map.of());
     return Map.of("id",id,"login",login,"name",name,"role","ADMIN");
   }
 

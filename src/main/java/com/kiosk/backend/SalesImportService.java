@@ -23,6 +23,25 @@ class SalesImportService {
 
   @Transactional
   public Map<String, Integer> importBackup(Map<String, List<Map<String, String>>> backup) {
+    return importBackup(backup, new Changes());
+  }
+
+  static final class Changes {
+    private static final int LIMIT = 50;
+    private final List<Map<String, String>> records = new ArrayList<>();
+    private int total;
+
+    void add(Map<String, String> record) {
+      total++;
+      if (records.size() < LIMIT) records.add(record);
+    }
+
+    List<Map<String, String>> records() { return records; }
+    int omitted() { return total - records.size(); }
+  }
+
+  @Transactional
+  public Map<String, Integer> importBackup(Map<String, List<Map<String, String>>> backup, Changes changes) {
     int salesAdded = 0, salesSkipped = 0, presenceAdded = 0, presenceUpdated = 0, presenceSkipped = 0, locationSamplesAdded = 0, locationSamplesSkipped = 0;
     Set<String> saleKeys = new HashSet<>();
     Set<String> presenceKeys = new HashSet<>();
@@ -86,6 +105,7 @@ class SalesImportService {
       for (var item : items) database.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,children_json) VALUES(?,?,?,?,?,?,?,?)", id(), saleId, item.productId(), item.name(), item.sku(), item.quantity(), item.price(), stringify(item.children()));
       database.update("INSERT INTO imported_sales(owner_id,source_sale_id,sale_id) VALUES(?,?,?)", grant.promoterId(), key, saleId);
       salesAdded++;
+      changes.add(Map.of("type","Sale added","recordId",saleId,"promoterId",grant.promoterId()));
     }
     for (var row : backup.get("kiosk_export_presence")) {
       Grant grant = grant(row);
@@ -104,9 +124,12 @@ class SalesImportService {
         throw invalid("Presence record does not match its attendance day.");
       var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE promoter_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
       if (existing.isEmpty()) {
-        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?)", id(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
+        String reportId = id();
+        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?)", reportId, sourceId, row.get("access_id"), grant.promoterId(), locationId,
             required(grant.profile().path("locationName").asText(), "location name", 160), start, end,attendanceDay);
         presenceAdded++;
+        changes.add(Map.of("type","Check-in added","recordId",reportId,"attendanceDayId",attendanceDay,
+            "checkedInAt",start.toInstant(ZoneOffset.UTC).toString()));
       } else {
         var match = existing.get(0);
         LocalDateTime previousStart = ((java.sql.Timestamp) match.get("checked_in_at")).toLocalDateTime();
@@ -115,6 +138,8 @@ class SalesImportService {
         if (previousEnd == null && end != null) {
           database.update("UPDATE presence_reports SET checked_out_at=? WHERE id=?", end, match.get("id"));
           presenceUpdated++;
+          changes.add(Map.of("type","Checkout added","recordId",match.get("id").toString(),"attendanceDayId",attendanceDay,
+              "checkedOutAt",end.toInstant(ZoneOffset.UTC).toString()));
         } else if (previousEnd != null && end != null && !previousEnd.equals(end)) {
           throw invalid("Checkout conflicts with an existing presence record.");
         } else {
@@ -160,7 +185,11 @@ class SalesImportService {
       if (!trustedAccess) event.put("source", "OFFLINE_IMPORT");
       Map<String, Object> result = locationEvidence.record(promoterId, event,assignment);
       if ("DUPLICATE_SEQUENCE".equals(result.get("status"))) locationSamplesSkipped++;
-      else locationSamplesAdded++;
+      else {
+        locationSamplesAdded++;
+        changes.add(Map.of("type","GPS fix added","recordId",eventId,"promoterId",promoterId,
+            "capturedAt",event.get("capturedAt").toString()));
+      }
     }
     return Map.of("salesAdded", salesAdded, "salesSkipped", salesSkipped, "presenceAdded", presenceAdded, "presenceUpdated", presenceUpdated, "presenceSkipped", presenceSkipped, "locationSamplesAdded", locationSamplesAdded, "locationSamplesSkipped", locationSamplesSkipped);
   }

@@ -29,6 +29,9 @@ import java.time.*;
 import java.math.BigDecimal;
 import java.util.*;
 
+import static com.kiosk.backend.AuditEvents.Action.*;
+import static com.kiosk.backend.AuditEvents.Resource.*;
+
 @SpringBootApplication
 public class KioskApplication {
   public static void main(String[] args) { SpringApplication.run(KioskApplication.class, args); }
@@ -139,7 +142,8 @@ class ApiController {
   private final JdbcTemplate db; private final TokenService tokens; private final BCryptPasswordEncoder encoder;
   private final LocationEvidenceService locationEvidence;
   private final ProductPricingService productPricing;
-  ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);}
+  private final AuditEvents audit;
+  ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence,AuditEvents audit){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);this.audit=audit;}
   private Principal user(HttpServletRequest r){return (Principal)r.getAttribute("principal");}
   private Principal require(HttpServletRequest r,String role){Principal p=user(r);if(p==null||!("ADMIN".equals(role)?AccessRoles.isAdmin(p.role()):p.role().equals(role)))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Insufficient role");return p;}
   private Map<String,Object> one(String sql,Object... args){var rows=db.queryForList(sql,args);if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Record not found");return rows.get(0);}
@@ -149,7 +153,12 @@ class ApiController {
   @PostMapping("/auth/login") Map<String,Object> login(@RequestBody Map<String,String> body){return tokens.login(body.getOrDefault("login",body.get("username")),body.get("password"));}
   @PostMapping("/auth/refresh") Map<String,Object> refresh(@RequestBody Map<String,String> b){return tokens.refresh(b.get("refreshToken"));}
   @PostMapping("/auth/logout") Map<String,Object> logout(@RequestBody(required=false) Map<String,String> b){if(b!=null)tokens.logout(b.get("refreshToken"));return Map.of("ok",true);}
-  @PostMapping("/auth/change-password") Map<String,Object> change(HttpServletRequest r,@RequestBody Map<String,String>b){Principal p=user(r);tokens.changePassword(p,b.get("currentPassword"),b.get("newPassword"));return tokens.login(p.login(),b.get("newPassword"));}
+  @Transactional @PostMapping("/auth/change-password") Map<String,Object> change(HttpServletRequest r,@RequestBody Map<String,String>b){
+    Principal p=user(r);
+    tokens.changePassword(p,b.get("currentPassword"),b.get("newPassword"));
+    if (AccessRoles.isAdmin(p.role())) audit.record(p,CHANGE_PASSWORD,ADMIN,p.id(),p.name(),Map.of());
+    return tokens.login(p.login(),b.get("newPassword"));
+  }
 
   @GetMapping("/products") List<Map<String,Object>> products(HttpServletRequest request) {
     Principal p=require(request,"PROMOTER");
@@ -168,8 +177,9 @@ class ApiController {
   private List<Map<String,Object>> saleRecords(String promoterId) {
     String query = """
         SELECT s.id,s.transaction_id AS "transactionId",s.created_at AS "createdAt",s.total_amount AS "totalAmount",
-               s.status,s.location_id AS "locationId",p.name AS promoter
-        FROM sales s JOIN promoters p ON p.id=s.promoter_id WHERE s.deleted_at IS NULL
+               s.status,s.location_id AS "locationId",p.name AS promoter,p.location
+        FROM sales s JOIN promoter_details p ON p.id=s.promoter_id
+        WHERE s.deleted_at IS NULL
         """;
     var sales = promoterId == null ? all(query+" ORDER BY s.created_at DESC")
         : all(query+" AND s.promoter_id=? ORDER BY s.created_at DESC",promoterId);
@@ -177,7 +187,10 @@ class ApiController {
     for (var sale : sales) {
       var timestamp = (java.sql.Timestamp)sale.get("createdAt");
       String utc = timestamp.toLocalDateTime().toInstant(ZoneOffset.UTC).toString();
-      if (promoterId != null) sale.remove("promoter");
+      if (promoterId != null) {
+        sale.remove("promoter");
+        sale.remove("location");
+      }
       sale.put("createdAt",utc);
       sale.put("date",utc.substring(0,10));
       sale.put("time",utc.substring(11,19));
@@ -271,8 +284,42 @@ class ApiController {
     return sales;
   }
 
-  @Transactional @DeleteMapping("/admin/sales/{id}") void deleteSale(HttpServletRequest request,@PathVariable String id){Principal admin=require(request,"ADMIN");var sales=all("SELECT status,location_id AS \"locationId\",deleted_at AS \"deletedAt\" FROM sales WHERE id=? FOR UPDATE",id);if(sales.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale not found.");var sale=sales.get(0);if(sale.get("deletedAt")!=null)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale was already deleted.");if("CONFIRMED".equals(sale.get("status"))){String location=Objects.toString(sale.get("locationId"),"");if(location.isBlank())throw new ResponseStatusException(HttpStatus.CONFLICT,"This older sale has no recorded kiosk, so its stock cannot be restored safely. Reconcile its stock location before deleting it.");var items=new PackSalesService(db).historyItems(id);if(items.isEmpty())throw new ResponseStatusException(HttpStatus.CONFLICT,"This sale has no item details, so its stock cannot be restored safely.");var restored=PackContents.stockQuantities(items);for(var entry:restored.entrySet()){if(!all("SELECT id FROM products WHERE id=?",entry.getKey()).isEmpty()){db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?) ON CONFLICT(product_id,location_id) DO UPDATE SET stock=product_location_stock.stock+EXCLUDED.stock",entry.getKey(),location,entry.getValue());}}}if(db.update("UPDATE sales SET deleted_at=?,deleted_by=? WHERE id=? AND deleted_at IS NULL",LocalDateTime.now(ZoneOffset.UTC),admin.login(),id)!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"Sale changed while it was being deleted. Refresh and try again.");}
-  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @Transactional @DeleteMapping("/admin/sales/{id}")
+  void deleteSale(HttpServletRequest request,@PathVariable String id) {
+    Principal actor = require(request,"ADMIN");
+    var sale = one("""
+        SELECT transaction_id AS "transactionId",status,location_id AS "locationId",
+          total_amount AS "totalAmount",deleted_at AS "deletedAt"
+        FROM sales WHERE id=? FOR UPDATE
+        """,id);
+    if (sale.get("deletedAt") != null)
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale was already deleted.");
+    String location = Objects.toString(sale.get("locationId"),"");
+    var restored = new LinkedHashMap<String,Integer>();
+    if ("CONFIRMED".equals(sale.get("status"))) {
+      if (location.isBlank())
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"This older sale has no recorded kiosk, so its stock cannot be restored safely. Reconcile its stock location before deleting it.");
+      var items = new PackSalesService(db).historyItems(id);
+      if (items.isEmpty())
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"This sale has no item details, so its stock cannot be restored safely.");
+      for (var entry : PackContents.stockQuantities(items).entrySet()) {
+        if (!all("SELECT id FROM products WHERE id=?",entry.getKey()).isEmpty()) {
+          db.update("""
+              INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?)
+              ON CONFLICT(product_id,location_id) DO UPDATE SET stock=product_location_stock.stock+EXCLUDED.stock
+              """,entry.getKey(),location,entry.getValue());
+          restored.put(entry.getKey(),entry.getValue());
+        }
+      }
+    }
+    if (db.update("UPDATE sales SET deleted_at=?,deleted_by=? WHERE id=? AND deleted_at IS NULL",
+        LocalDateTime.now(ZoneOffset.UTC),actor.login(),id) != 1)
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"Sale changed while it was being deleted. Refresh and try again.");
+    sale.remove("deletedAt");
+    audit.change(actor,DELETE,SALES,id,sale.get("transactionId").toString(),sale,Map.of(),
+        restored.isEmpty() ? Map.of() : Map.of("restoredStock",restored));
+  }
+
   @GetMapping("/admin/attendance")
   List<Map<String,Object>> adminPresence(HttpServletRequest request,
       @RequestParam(required=false) @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate from,
@@ -291,8 +338,33 @@ class ApiController {
     return new AttendanceDayService(db).detail(promoterId,day);
   }
 
-  @Transactional @PostMapping("/admin/products") Map<String,Object> addProduct(HttpServletRequest r,@RequestBody Map<String,Object>b){require(r,"ADMIN");String id=id();productPricing.save(id,b,true);return adminProduct(id);}
-  @Transactional @PatchMapping("/admin/products/{id}") Map<String,Object> editProduct(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object>b){require(r,"ADMIN");productPricing.save(id,b,false);return adminProduct(id);}
+  @Transactional @PostMapping("/admin/products")
+  Map<String,Object> addProduct(HttpServletRequest request,@RequestBody Map<String,Object> body) {
+    Principal actor = require(request,"ADMIN");
+    String id = id();
+    productPricing.save(id,body,true);
+    var product = adminProduct(id);
+    audit.change(actor,CREATE,PRODUCT,id,product.get("name").toString(),Map.of(),productFields(product),Map.of());
+    return product;
+  }
+
+  @Transactional @PatchMapping("/admin/products/{id}")
+  Map<String,Object> editProduct(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
+    Principal actor = require(request,"ADMIN");
+    one("SELECT id FROM products WHERE id=? FOR UPDATE",id);
+    var before = productFields(adminProduct(id));
+    productPricing.save(id,body,false);
+    var product = adminProduct(id);
+    audit.change(actor,UPDATE,PRODUCT,id,product.get("name").toString(),before,productFields(product),Map.of());
+    return product;
+  }
+
+  private static Map<String,Object> productFields(Map<String,Object> product) {
+    var fields = new LinkedHashMap<String,Object>();
+    for (String key : List.of("name","sku","categoryId","role","price","totalQuantity","minimumStock",
+        "productType","status","imageUrl","parentIds")) fields.put(key,product.get(key));
+    return fields;
+  }
   private static int stockValue(Object raw) {
     try {
       if (!(raw instanceof Number number)) throw new ArithmeticException();
@@ -306,62 +378,137 @@ class ApiController {
 
   @Transactional @PatchMapping("/admin/products/{id}/stock")
   Map<String,Object> editProductStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    require(request,"ADMIN");
+    Principal actor = require(request,"ADMIN");
     one("SELECT id FROM products WHERE id=? FOR UPDATE",id);
     if (!(body.get("stocks") instanceof List<?> requested) || requested.isEmpty())
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a location and stock quantity.");
     var seen = new HashSet<String>();
+    var before = new LinkedHashMap<String,Object>();
+    var after = new LinkedHashMap<String,Object>();
     for (var value : requested) {
       if (!(value instanceof Map<?,?> row))
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Invalid stock row.");
       String location = Objects.toString(row.get("locationId"),"");
-      if (location.isBlank() || !seen.add(location) || all("SELECT id FROM locations WHERE id=? FOR KEY SHARE",location).isEmpty())
+      var kiosk = all("SELECT name FROM locations WHERE id=? FOR KEY SHARE",location);
+      if (location.isBlank() || !seen.add(location) || kiosk.isEmpty())
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose distinct locations from the master list.");
+      int quantity = stockValue(row.get("stock"));
+      var balance = db.queryForList("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
+          Integer.class,id,location);
+      String label = "Stock at " + kiosk.get(0).get("name");
+      before.put(label,balance.isEmpty() ? 0 : balance.get(0));
+      after.put(label,quantity);
       db.update("""
           INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?)
           ON CONFLICT(product_id,location_id) DO UPDATE SET stock=EXCLUDED.stock
-          """,id,location,stockValue(row.get("stock")));
+          """,id,location,quantity);
     }
-    return adminProduct(id);
+    var product = adminProduct(id);
+    audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),before,after,Map.of("locationIds",seen));
+    return product;
   }
 
   @Transactional @PatchMapping("/admin/products/{id}/minimum-stock")
   Map<String,Object> editProductMinimumStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    require(request,"ADMIN");
-    if (db.update("UPDATE products SET minimum_stock=? WHERE id=?",stockValue(body.get("minimumStock")),id)==0)
-      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Product not found.");
-    return adminProduct(id);
+    Principal actor = require(request,"ADMIN");
+    var before = one("SELECT minimum_stock AS \"minimumStock\" FROM products WHERE id=? FOR UPDATE",id);
+    db.update("UPDATE products SET minimum_stock=? WHERE id=?",stockValue(body.get("minimumStock")),id);
+    var product = adminProduct(id);
+    audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),before,
+        Map.of("minimumStock",product.get("minimumStock")),Map.of());
+    return product;
   }
 
-  @Transactional @DeleteMapping("/admin/products/{id}") void delProduct(HttpServletRequest r,@PathVariable String id){require(r,"ADMIN");productPricing.assertCanDelete(id);if(!all("SELECT id FROM sale_items WHERE product_id=?",id).isEmpty())throw new ResponseStatusException(HttpStatus.CONFLICT,"Product has sales history; set it inactive instead");db.update("DELETE FROM products WHERE id=?",id);}
-  @Transactional @PostMapping("/admin/locations") Map<String,Object> addLocation(HttpServletRequest r,@RequestBody Map<String,Object>b){require(r,"ADMIN");String name=Objects.toString(b.get("name"),"").trim();if(name.isBlank()||name.length()>160)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Location name is required and must be 160 characters or fewer.");if(!all("SELECT id FROM locations WHERE LOWER(name)=LOWER(?)",name).isEmpty())throw new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");String id=UUID.randomUUID().toString();try{db.update("INSERT INTO locations(id,name) VALUES(?,?)",id,name);}catch(DuplicateKeyException error){throw new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");}return one("SELECT id,name FROM locations WHERE id=?",id);}
-  @Transactional @PatchMapping("/admin/locations/{id}") Map<String,Object> editLocation(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object>b){require(r,"ADMIN");String name=Objects.toString(b.get("name"),"").trim();if(name.isBlank()||name.length()>160)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Location name is required and must be 160 characters or fewer.");if(!all("SELECT id FROM locations WHERE LOWER(name)=LOWER(?) AND id<>?",name,id).isEmpty())throw new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");try{if(db.update("UPDATE locations SET name=? WHERE id=? AND id<>'__unassigned__'",name,id)==0)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Location not found.");}catch(DuplicateKeyException error){throw new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");}return one("SELECT id,name FROM locations WHERE id=?",id);}
+  @Transactional @DeleteMapping("/admin/products/{id}")
+  void delProduct(HttpServletRequest request,@PathVariable String id) {
+    Principal actor = require(request,"ADMIN");
+    var row = all("SELECT id FROM products WHERE id=? FOR UPDATE",id);
+    if (row.isEmpty()) return;
+    var product = adminProduct(id);
+    productPricing.assertCanDelete(id);
+    if (!all("SELECT id FROM sale_items WHERE product_id=?",id).isEmpty())
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"Product has sales history; set it inactive instead");
+    var stock = all("SELECT location_id AS \"locationId\", stock FROM product_location_stock WHERE product_id=? AND stock>0 ORDER BY location_id FOR UPDATE",id);
+    db.update("DELETE FROM products WHERE id=?",id);
+    audit.change(actor,DELETE,PRODUCT,id,product.get("name").toString(),productFields(product),Map.of(),
+        stock.isEmpty() ? Map.of() : Map.of("removedStock",stock));
+  }
+
+  @Transactional @PostMapping("/admin/locations")
+  Map<String,Object> addLocation(HttpServletRequest request,@RequestBody Map<String,Object> body) {
+    Principal actor = require(request,"ADMIN");
+    String name = locationName(body);
+    String id = id();
+    try { db.update("INSERT INTO locations(id,name) VALUES(?,?)",id,name); }
+    catch (DuplicateKeyException error) { throw duplicateLocation(); }
+    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),Map.of("name",name),Map.of());
+    return Map.of("id",id,"name",name);
+  }
+
+  @Transactional @PatchMapping("/admin/locations/{id}")
+  Map<String,Object> editLocation(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
+    Principal actor = require(request,"ADMIN");
+    String name = locationName(body);
+    var before = one("SELECT name FROM locations WHERE id=? FOR UPDATE",id);
+    try { db.update("UPDATE locations SET name=? WHERE id=?",name,id); }
+    catch (DuplicateKeyException error) { throw duplicateLocation(); }
+    audit.change(actor,UPDATE,LOCATION,id,name,before,Map.of("name",name),Map.of());
+    return Map.of("id",id,"name",name);
+  }
+
+  private static String locationName(Map<String,Object> body) {
+    String name = Objects.toString(body.get("name"),"").trim();
+    if (name.isBlank() || name.length()>160)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Location name is required and must be 160 characters or fewer.");
+    return name;
+  }
+
+  private static ResponseStatusException duplicateLocation() {
+    return new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");
+  }
   @Transactional @DeleteMapping("/admin/locations/{id}")
   void deleteLocation(HttpServletRequest request, @PathVariable String id) {
-    require(request,"ADMIN");
-    if (all("SELECT id FROM locations WHERE id=? FOR UPDATE",id).isEmpty())
-      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Location not found.");
+    Principal actor = require(request,"ADMIN");
+    var location = one("SELECT name FROM locations WHERE id=? FOR UPDATE",id);
     if (!all("SELECT id FROM sales WHERE location_id=? LIMIT 1",id).isEmpty())
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This location has sales history and cannot be deleted.");
     if (!all("SELECT 1 FROM product_location_stock WHERE location_id=? AND stock>0 LIMIT 1",id).isEmpty()) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has stock. Reconcile its quantities before deleting it.");
     }
+    var promoters = all("SELECT id,name FROM promoters WHERE location_id=? ORDER BY id",id);
     db.update("DELETE FROM product_location_stock WHERE location_id=?",id);
     db.update("DELETE FROM locations WHERE id=?",id);
+    audit.change(actor,DELETE,LOCATION,id,location.get("name").toString(),location,Map.of(),
+        promoters.isEmpty() ? Map.of() : Map.of("promotersUnassigned",promoters));
   }
 
   @Transactional @PostMapping("/admin/promoters")
   Map<String,Object> addPromoter(HttpServletRequest request,@RequestBody Map<String,Object> body) {
-    require(request,"ADMIN");
-    return savePromoter(id(),body,true);
+    Principal actor = require(request,"ADMIN");
+    var promoter = savePromoter(id(),body,true);
+    auditPromoter(actor,CREATE,Map.of(),promoter);
+    return promoter;
   }
 
   @Transactional @PatchMapping("/admin/promoters/{id}")
   Map<String,Object> editPromoter(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    require(request,"ADMIN");
-    var fields = new HashMap<>(one(PROMOTER_FIELDS + " WHERE id=?",id));
+    Principal actor = require(request,"ADMIN");
+    one("SELECT id FROM promoters WHERE id=? FOR UPDATE",id);
+    var before = one(PROMOTER_FIELDS + " WHERE id=?",id);
+    var fields = new HashMap<>(before);
     fields.putAll(body);
-    return savePromoter(id,fields,false);
+    var promoter = savePromoter(id,fields,false);
+    auditPromoter(actor,UPDATE,before,promoter);
+    return promoter;
+  }
+
+  private void auditPromoter(Principal actor, AuditEvents.Action action, Map<String,Object> before, Map<String,Object> after) {
+    var record = after.isEmpty() ? before : after;
+    var previous = new LinkedHashMap<>(before);
+    var current = new LinkedHashMap<>(after);
+    previous.remove("id");
+    current.remove("id");
+    audit.change(actor,action,PROMOTER,record.get("id").toString(),record.get("name").toString(),previous,current,Map.of());
   }
 
   private Map<String,Object> savePromoter(String id, Map<String,Object> fields, boolean create) {
@@ -413,12 +560,15 @@ class ApiController {
   private static String validZone(Object raw){String zone=Objects.toString(raw,"Asia/Kolkata");try{ZoneId.of(zone);return zone;}catch(DateTimeException error){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Shift timezone must be a valid IANA timezone.");}}
   @Transactional @DeleteMapping("/admin/promoters/{id}")
   void delPromoter(HttpServletRequest request, @PathVariable String id) {
-    require(request,"ADMIN");
+    Principal actor = require(request,"ADMIN");
+    one("SELECT id FROM promoters WHERE id=? FOR UPDATE",id);
+    var before = one(PROMOTER_FIELDS + " WHERE id=?",id);
     try {
       if (db.update("DELETE FROM promoters WHERE id=?",id)==0)
         throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Promoter not found.");
     } catch (org.springframework.dao.DataIntegrityViolationException ex) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This promoter has history. Set the account inactive instead.");
     }
+    auditPromoter(actor,DELETE,before,Map.of());
   }
 }

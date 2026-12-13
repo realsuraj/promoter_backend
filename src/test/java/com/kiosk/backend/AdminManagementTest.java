@@ -1,5 +1,7 @@
 package com.kiosk.backend;
 
+import static org.mockito.Mockito.mock;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.*;
 import org.springframework.core.io.ClassPathResource;
@@ -38,9 +40,9 @@ class AdminManagementTest {
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql"),new ClassPathResource("db/migration/V4__attendance_assignment_snapshots.sql")).execute(source);
     TestDatabaseSchema.populateAttendanceDays(source);
     tokens=new TokenService("super-admin-tests-stable-signing-key-32-characters",db,encoder);
-    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder),new AdminSessionController(tokens),
-        new ApiController(db,tokens,encoder,new LocationEvidenceService(db)),
-        new CategoryMasterController(new CategoryMasterService(db))).addFilters(new AuthFilter(tokens)).build();
+    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class)),new AdminSessionController(tokens,mock(AuditEvents.class)),
+        new ApiController(db,tokens,encoder,new LocationEvidenceService(db),mock(AuditEvents.class)),
+        new CategoryMasterController(new CategoryMasterService(db),mock(AuditEvents.class))).addFilters(new AuthFilter(tokens)).build();
   }
 
   private String bearer(String login) { return "Bearer "+tokens.login(login,PASSWORD).get("accessToken"); }
