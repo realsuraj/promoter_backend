@@ -23,7 +23,7 @@ class SalesImportController {
   @PostMapping(value = "/sales", consumes = "multipart/form-data")
   Map<String, Integer> importSales(HttpServletRequest request, @RequestParam("files") List<MultipartFile> files) {
     Principal principal = (Principal) request.getAttribute("principal");
-    if (principal == null || !principal.role().equals("ADMIN")) {
+    if (principal == null || !AccessRoles.isAdmin(principal.role())) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
     }
     try {

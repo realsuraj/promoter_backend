@@ -12,7 +12,7 @@ CREATE USER kiosk_app;
 CREATE DATABASE kiosk OWNER kiosk_app;
 ```
 
-Flyway initializes an empty PostgreSQL database from `src/main/resources/db/migration/V1__kiosk.sql`. New changes belong in additional numbered migrations. The application does not seed business records or reset existing accounts. Set `DATABASE_PASSWORD` to the password assigned above and use a random `JWT_SECRET` of at least 32 characters. On the first start, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` (at least 12 characters) to create the initial administrator.
+Flyway initializes an empty PostgreSQL database from `src/main/resources/db/migration/V1__kiosk.sql`. New changes belong in additional numbered migrations. The application does not seed business records or reset existing accounts. Set `DATABASE_PASSWORD` to the password assigned above. A signing key is generated once in `~/.kiosk/jwt-secret` and reused on restart. Set `JWT_SECRET_FILE` to choose another persistent path, or provide a fixed `JWT_SECRET` of at least 32 characters. On the first start, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` (at least 12 characters) to create the initial administrator.
 
 An older pre-Flyway installation must be migrated before startup. Never baseline a legacy schema directly. The local December 2026 reset restored only the catalog, inventory, locations and promoters, retained existing login accounts separately and registered the resulting V1 schema. Previous offline assignments were cleared. Issue new access files before collecting offline sales.
 
@@ -26,10 +26,9 @@ An older pre-Flyway installation must be migrated before startup. Never baseline
 ./mvnw spring-boot:run
 ```
 
-The API listens on `http://localhost:8080/api/v1`. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to override the local PostgreSQL connection. Configure the secret and initial admin before starting. For example, in PowerShell:
+The API listens on `http://localhost:8080/api/v1`. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to override the local PostgreSQL connection. Configure the initial admin before the first start. Keep the same signing key across restarts. For example, in PowerShell:
 
 ```powershell
-$env:JWT_SECRET = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
 $env:ADMIN_USERNAME = "your-admin-login"
 $env:ADMIN_PASSWORD = "use-a-unique-password-of-12-or-more-characters"
 ```
@@ -109,6 +108,30 @@ Sale items contain a priced parent with a `children` array of `{productId, quant
 
 Each offline record must reference a registered access-file ID and its candidate. Sales must use assigned product IDs and original issued prices. Imports never create products or profiles. Pending sales become confirmed and deduct stock once, preserving original UTC timestamps and quantities. Already imported records are skipped after checking their contents. Existing synchronized online sales may be recognized by their server transaction ID without an offline assignment.
 
-Manual presence is saved in `presence_reports`. Duplicate check-ins are skipped; an open check-in can receive its checkout on a later import. Conflicting dates or assignments are rejected. The mobile app records precise GPS samples every 15 minutes during an assigned shift and keeps them in its offline queue for CSV export. `location_events` stores each sample's timestamp, coordinates, accuracy, kiosk distance, device, sequence, and verification status. `GET /admin/attendance` includes individual GPS samples, with only in-geofence samples counting toward verified time; samples imported without a registered access file are stored as unverified. The entire sales/presence import is transactional.
+Manual presence is saved in `presence_reports`. Duplicate check-ins are skipped; an open check-in can receive its checkout on a later import. Conflicting dates or assignments are rejected. The mobile app records precise GPS samples every 15 minutes during an assigned shift and keeps them in its offline queue for CSV export. `location_events` stores each sample's timestamp, coordinates, accuracy, kiosk distance, device, sequence, and verification status. `GET /admin/attendance` returns one summary per promoter and shift date, with only accepted GPS intervals counting toward verified time; samples imported without a registered access file are stored as unverified. The entire sales/presence import is transactional.
 
 Run regression tests with `.\mvnw.cmd test` on Windows or `./mvnw test` on macOS/Linux.
+
+## Admin browser sessions
+
+The admin panel uses `POST /auth/admin/login|refresh|logout` with JSON requests. The refresh credential is a 30-day persistent HttpOnly cookie scoped to `/api/v1/auth/admin` with SameSite Strict. HTTPS requests receive a Secure cookie. Deploy the admin and API under the same site and configure trusted proxy HTTPS forwarding when terminating TLS upstream. Session responses use Cache-Control no-store and omit refresh credentials from their JSON bodies.
+
+Access tokens remain in browser memory for 15 minutes. Reloads and browser restarts restore the user through the cookie. Expired access tokens renew once before retrying requests. Tabs coordinate cookie rotation with Web Locks and share sign-out notifications. Connection failures preserve the saved session and allow retry. Logout revokes the database session and clears the cookie. Password changes revoke existing sessions. Mobile bearer-token authentication remains available on the original auth endpoints.
+
+Back up the signing key securely and reuse it for each server instance. Database sessions survive API restarts. Changing the configured key invalidates existing access tokens, while valid refresh sessions can renew them.
+
+## Super admin and admin accounts
+
+`super_admins` links the single super admin to an existing `app_users` account. Credentials remain in `app_users`, and `authenticated_users` exposes the effective role. V3 grants this assignment to the existing `suraj` admin without changing its password. An empty installation can bootstrap it with `ADMIN_USERNAME=suraj` and a strong `ADMIN_PASSWORD`. Repeated startup preserves the password.
+
+Only a SUPER_ADMIN can use `GET /api/v1/admin/admins` and `POST /api/v1/admin/admins`. Creation accepts `login`, `name` and `password` and always produces a regular ADMIN with a BCrypt password hash. Listings omit all credentials. The super admin retains normal operational access. Other admins and promoters cannot call these management endpoints. Role changes take effect when the stored session renews.
+
+## Daily attendance and interval evidence
+
+`GET /admin/attendance?from=YYYY-MM-DD&to=YYYY-MM-DD&promoterId=...` lists daily summaries for a range of up to 93 days. Days with evidence and the current work date of active promoters are included. Historical dates without evidence are not assumed to be absences. `GET /admin/attendance/{promoterId}/{date}` returns every scheduled 15-minute interval, the original fixes, receipt times, accuracy, distance, source, device sequence, missing intervals and reported punch times.
+
+Full day requires the assigned target minutes. Half day requires at least half the target. Positive attendance below half is Partial. Each interval uses its latest accepted fix, so repeated fixes and multiple devices cannot multiply credit. Missing, outside-kiosk, low-accuracy, mock and untrusted fixes add no verified time. The current interval is capped to elapsed minutes, and short final intervals use their actual duration. Extra verified time beyond the target remains visible and progress is capped at 100 percent. These are sampled GPS attendance estimates, not proof of continuous presence between fixes.
+
+Work dates use the assigned time zone and the starting date for overnight shifts. V4 snapshots assignment names, schedule and target on new samples so later edits do not rewrite those days. Older evidence without snapshots uses the current assignment because the previous settings were not recorded. Original received times are unknown for pre-V4 evidence. Reported punch intervals are merged and displayed separately without creating GPS credit.
+
+Online promoter profiles include a shift-limited `locationUploadToken`. It authorizes only POST `/promoter/location-events/batch`, is checked against the existing active session, and is invalid for sales, passwords, profiles and admin routes. Android uses it to upload durable queued fixes while Flutter is closed, retrying when connectivity returns. Offline file-only sessions continue to use CSV export/import.

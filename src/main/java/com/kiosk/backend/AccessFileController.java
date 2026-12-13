@@ -17,7 +17,7 @@ class AccessFileController {
   @PostMapping("/{id}/access-file")
   Map<String, Object> issue(HttpServletRequest request, @PathVariable String id, @RequestBody IssueRequest body) {
     Principal principal = (Principal) request.getAttribute("principal");
-    if (principal == null || !principal.role().equals("ADMIN")) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
+    if (principal == null || !AccessRoles.isAdmin(principal.role())) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
     try {
       return service.issue(id, body.password(), body.productIds());
     } catch (IllegalArgumentException error) {

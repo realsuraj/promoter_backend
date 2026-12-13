@@ -12,6 +12,19 @@ final class TestDatabaseSchema {
   private TestDatabaseSchema() {}
 
   static void populate(DataSource source) throws IOException {
+    populateBeforeSuperAdmin(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql")).execute(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V4__attendance_assignment_snapshots.sql")).execute(source);
+    populateAttendanceDays(source);
+  }
+
+  static void populateAttendanceDays(DataSource source) throws IOException {
+    String migration=new ClassPathResource("db/migration/V5__attendance_days.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replaceAll("(?s)-- POSTGRESQL_BACKFILL_START.*?-- POSTGRESQL_BACKFILL_END","");
+    new ResourceDatabasePopulator(new ByteArrayResource(migration.getBytes(StandardCharsets.UTF_8))).execute(source);
+  }
+
+  static void populateBeforeSuperAdmin(DataSource source) throws IOException {
     // H2 does not support PostgreSQL expression indexes. A generated column
     // preserves the same case-insensitive uniqueness rule in regression tests.
     String schema = new ClassPathResource("db/migration/V1__kiosk.sql").getContentAsString(StandardCharsets.UTF_8)

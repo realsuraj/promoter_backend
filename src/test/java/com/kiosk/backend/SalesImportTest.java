@@ -159,8 +159,8 @@ class SalesImportTest {
     assertEquals(1, count("presence_reports"));
     var request = new MockHttpServletRequest();
     request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
-    var records = new ApiController(database, null, null, new LocationEvidenceService(database)).adminPresence(request);
-    assertEquals("Reported", records.get(0).get("status"));
+    var records = new ApiController(database, null, null, new LocationEvidenceService(database)).adminPresence(request,java.time.LocalDate.of(2026,12,11),java.time.LocalDate.of(2026,12,11),"promoter");
+    assertEquals("REPORTED_UNVERIFIED", records.get(0).get("status"));
     assertEquals(0, records.get(0).get("verifiedMinutes"));
     assertEquals(60L, records.get(0).get("reportedMinutes"));
   }

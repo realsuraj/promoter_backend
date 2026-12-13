@@ -57,7 +57,7 @@ class CategoryMasterController {
   CategoryMasterController(CategoryMasterService categories) { this.categories = categories; }
 
   private void requireAdmin(HttpServletRequest request) {
-    if (!(request.getAttribute("principal") instanceof Principal principal) || !"ADMIN".equals(principal.role()))
+    if (!(request.getAttribute("principal") instanceof Principal principal) || !AccessRoles.isAdmin(principal.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
   }
 

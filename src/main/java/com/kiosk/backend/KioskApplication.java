@@ -43,12 +43,18 @@ public class KioskApplication {
         throw new IllegalStateException("Set both ADMIN_USERNAME and an ADMIN_PASSWORD of at least 12 characters.");
       if (db.queryForObject("SELECT COUNT(*) FROM app_users WHERE LOWER(login)=LOWER(?)", Integer.class, adminLogin) == 0)
         db.update("INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id) VALUES(?,?,?,?,?,?)", UUID.randomUUID().toString(), adminLogin.trim(), encoder.encode(adminPassword), "ADMIN", "Administrator", null);
+      if ("suraj".equalsIgnoreCase(adminLogin.trim()))
+        db.update("""
+            INSERT INTO super_admins(user_id)
+            SELECT id FROM app_users WHERE LOWER(login)='suraj' AND role='ADMIN'
+              AND NOT EXISTS (SELECT 1 FROM super_admins)
+            ON CONFLICT DO NOTHING
+            """);
     }
   }; }
-  @Bean TokenService tokenService(@Value("${kiosk.jwt-secret}") String secret, JdbcTemplate db, BCryptPasswordEncoder enc) {
-    if (secret == null || secret.length() < 32 || secret.startsWith("replace-this-secret"))
-      throw new IllegalStateException("Set JWT_SECRET to a random value with at least 32 characters.");
-    return new TokenService(secret,db,enc);
+  @Bean TokenService tokenService(@Value("${kiosk.jwt-secret}") String secret,
+      @Value("${kiosk.jwt-secret-file}") String secretFile, JdbcTemplate db, BCryptPasswordEncoder enc) throws java.io.IOException {
+    return new TokenService(JwtSigningKey.load(secret,java.nio.file.Path.of(secretFile)),db,enc);
   }
   @Bean AuthFilter authFilter(TokenService tokens) { return new AuthFilter(tokens); }
 }
@@ -59,7 +65,7 @@ class TokenService {
   private final String secret; private final JdbcTemplate db; private final BCryptPasswordEncoder encoder;
   TokenService(String secret,JdbcTemplate db,BCryptPasswordEncoder encoder){this.secret=secret;this.db=db;this.encoder=encoder;}
   synchronized Map<String,Object> login(String login,String password) {
-    var rows=db.queryForList("SELECT u.* FROM app_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE LOWER(u.login)=LOWER(?) AND (u.role='ADMIN' OR p.status='Active')",login);
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE LOWER(u.login)=LOWER(?) AND (u.role IN ('ADMIN','SUPER_ADMIN') OR p.status='Active')",login);
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
     return tokens(p);
@@ -77,22 +83,38 @@ class TokenService {
   private String jwt(Principal p,String sessionId,Instant expiry) {
     try { ObjectMapper mapper=new ObjectMapper(); String head=b64(mapper.writeValueAsBytes(Map.of("alg","HS256","typ","JWT"))); String body=b64(mapper.writeValueAsBytes(Map.of("sub",p.id(),"sid",sessionId,"login",p.login(),"role",p.role(),"name",p.name(),"promoterId",p.promoterId()==null?"":p.promoterId(),"exp",expiry.getEpochSecond(),"password_change_required",false))); String raw=head+"."+body; return raw+"."+Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(raw)); }catch(Exception e){throw new IllegalStateException(e);}
   }
-  synchronized Principal verify(String token) {
+  synchronized Principal verify(String token) { return verify(token,false); }
+  synchronized Principal verifyLocationToken(String token) { return verify(token,true); }
+  private Principal verify(String token,boolean locationOnly) {
     try { String[] p=token.split("\\."); if(p.length!=3)return null; String raw=p[0]+"."+p[1]; byte[] signature=Base64.getUrlDecoder().decode(p[2]); if(!MessageDigest.isEqual(signature,hmac(raw)))return null;
       Map<?,?> claims=new ObjectMapper().readValue(Base64.getUrlDecoder().decode(p[1]),Map.class); if(((Number)claims.get("exp")).longValue()<=Instant.now().getEpochSecond())return null;
+      if (claims.get("scope")!=null && (!locationOnly || !"LOCATION_UPLOAD".equals(claims.get("scope")) || !"PROMOTER".equals(claims.get("role")))) return null;
+      if (claims.get("nbf") instanceof Number n && Instant.now().getEpochSecond()<n.longValue()) return null;
       String userId=Objects.toString(claims.get("sub"),""), sessionId=Objects.toString(claims.get("sid"),"");
       if(sessionId.isBlank()||db.queryForList("SELECT id FROM auth_sessions WHERE id=? AND user_id=? AND revoked_at_epoch_ms IS NULL AND expires_at_epoch_ms>?",sessionId,userId,System.currentTimeMillis()).isEmpty())return null;
-      var users=db.queryForList("SELECT u.id,u.login,u.role,u.display_name,u.promoter_id FROM app_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND u.role=? AND (u.role<>'PROMOTER' OR p.status='Active')",userId,Objects.toString(claims.get("role"),""));
+      var users=db.queryForList("SELECT u.id,u.login,u.role,u.display_name,u.promoter_id FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND u.role=? AND (u.role<>'PROMOTER' OR p.status='Active')",userId,Objects.toString(claims.get("role"),""));
       if(users.isEmpty())return null; var user=users.get(0);
       return new Principal(Objects.toString(user.get("id")),Objects.toString(user.get("login")),Objects.toString(user.get("role")),Objects.toString(user.get("display_name")),(String)user.get("promoter_id"));
     }catch(Exception e){return null;}
   }
+  synchronized String locationUploadToken(String access,Instant from,Instant until) {
+    Principal p=verify(access);
+    if(p==null || !"PROMOTER".equals(p.role())) throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Promoter session required.");
+    try {
+      Map<String,Object> claims=new ObjectMapper().readValue(Base64.getUrlDecoder().decode(access.split("\\.")[1]),Map.class);
+      claims.put("scope","LOCATION_UPLOAD");claims.put("nbf",from.getEpochSecond());claims.put("exp",until.getEpochSecond());
+      String head=b64(new ObjectMapper().writeValueAsBytes(Map.of("alg","HS256","typ","JWT")));
+      String raw=head+"."+b64(new ObjectMapper().writeValueAsBytes(claims));
+      return raw+"."+Base64.getUrlEncoder().withoutPadding().encodeToString(hmac(raw));
+    } catch(Exception error) { throw new IllegalStateException("Could not authorize background location upload.",error); }
+  }
+
   private byte[] hmac(String s)throws Exception{Mac mac=Mac.getInstance("HmacSHA256");mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8),"HmacSHA256"));return mac.doFinal(s.getBytes(StandardCharsets.UTF_8));}
   private String b64(byte[] b){return Base64.getUrlEncoder().withoutPadding().encodeToString(b);}
   synchronized Map<String,Object> refresh(String value){
     if(value==null||value.isBlank())throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Refresh token expired");
     String next=UUID.randomUUID().toString();long now=System.currentTimeMillis(),expiry=Instant.now().plus(Duration.ofDays(30)).toEpochMilli();
-    var rows=db.queryForList("SELECT s.id,u.id AS user_id,u.login,u.role,u.display_name,u.promoter_id FROM auth_sessions s JOIN app_users u ON u.id=s.user_id LEFT JOIN promoters p ON p.id=u.promoter_id WHERE s.refresh_token_hash=? AND s.revoked_at_epoch_ms IS NULL AND s.expires_at_epoch_ms>? AND (u.role<>'PROMOTER' OR p.status='Active')",hash(value),now);
+    var rows=db.queryForList("SELECT s.id,u.id AS user_id,u.login,u.role,u.display_name,u.promoter_id FROM auth_sessions s JOIN authenticated_users u ON u.id=s.user_id LEFT JOIN promoters p ON p.id=u.promoter_id WHERE s.refresh_token_hash=? AND s.revoked_at_epoch_ms IS NULL AND s.expires_at_epoch_ms>? AND (u.role<>'PROMOTER' OR p.status='Active')",hash(value),now);
     if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Refresh token expired");var row=rows.get(0);
     if(db.update("UPDATE auth_sessions SET refresh_token_hash=?,expires_at_epoch_ms=? WHERE id=? AND refresh_token_hash=? AND revoked_at_epoch_ms IS NULL",hash(next),expiry,row.get("id"),hash(value))!=1)throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Refresh token expired");
     Principal principal=new Principal(Objects.toString(row.get("user_id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
@@ -105,9 +127,9 @@ class TokenService {
 
 class AuthFilter extends OncePerRequestFilter {
   private final TokenService tokens; AuthFilter(TokenService t){tokens=t;}
-  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !r.getRequestURI().startsWith("/api/v1/")||r.getRequestURI().matches(".*/auth/(login|refresh|logout)$")||r.getMethod().equals("OPTIONS");}
+  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !r.getRequestURI().startsWith("/api/v1/")||r.getRequestURI().matches("/api/v1/auth/(admin/)?(login|refresh|logout)")||r.getMethod().equals("OPTIONS");}
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
-    String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?tokens.verify(auth.substring(7)):null;
+    String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}req.setAttribute("principal",p);chain.doFilter(req,res);
   }
 }
@@ -119,7 +141,7 @@ class ApiController {
   private final ProductPricingService productPricing;
   ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);}
   private Principal user(HttpServletRequest r){return (Principal)r.getAttribute("principal");}
-  private Principal require(HttpServletRequest r,String role){Principal p=user(r);if(p==null||!p.role().equals(role))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Insufficient role");return p;}
+  private Principal require(HttpServletRequest r,String role){Principal p=user(r);if(p==null||!("ADMIN".equals(role)?AccessRoles.isAdmin(p.role()):p.role().equals(role)))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Insufficient role");return p;}
   private Map<String,Object> one(String sql,Object... args){var rows=db.queryForList(sql,args);if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Record not found");return rows.get(0);}
   private List<Map<String,Object>> all(String sql,Object... args){return db.queryForList(sql,args);}
   private String id(){return UUID.randomUUID().toString();}
@@ -135,7 +157,11 @@ class ApiController {
     if(location.isBlank()) throw new ResponseStatusException(HttpStatus.CONFLICT,"Assign a kiosk before loading its inventory.");
     return productPricing.mobileCatalog(location,null);
   }
-  @GetMapping("/promoter/profile") Map<String,Object> profile(HttpServletRequest r){Principal p=require(r,"PROMOTER");Map<String,Object> m=one("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\",status FROM promoter_details WHERE id=?",p.promoterId());m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);LocationEvidenceService.applyTrackingAuthorization(m,Instant.now());return m;}
+  @GetMapping("/promoter/profile") Map<String,Object> profile(HttpServletRequest r){Principal p=require(r,"PROMOTER");Map<String,Object> m=one("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\",status FROM promoter_details WHERE id=?",p.promoterId());m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);LocationEvidenceService.applyTrackingAuthorization(m,Instant.now());
+    if(!Objects.toString(m.get("trackingWindowEnd"),"").isBlank())
+      m.put("locationUploadToken",tokens.locationUploadToken(r.getHeader("Authorization").substring(7),
+          Instant.parse(m.get("trackingWindowStart").toString()),Instant.parse(m.get("trackingWindowEnd").toString())));
+    return m;}
   @GetMapping("/promoter/dashboard") Map<String,Object> dashboard(HttpServletRequest r){Principal p=require(r,"PROMOTER");var result=one("SELECT COALESCE(SUM(s.total_amount),0) AS revenue, COALESCE(SUM((SELECT COALESCE(SUM(quantity),0) FROM sale_items i WHERE i.sale_id=s.id)),0) AS units FROM sales s JOIN promoters p ON p.id=s.promoter_id WHERE s.promoter_id=? AND s.status='CONFIRMED' AND s.deleted_at IS NULL AND CAST((s.created_at AT TIME ZONE 'UTC' AT TIME ZONE p.shift_timezone) AS DATE)=CAST((CURRENT_TIMESTAMP AT TIME ZONE p.shift_timezone) AS DATE)",p.promoterId());return Map.of("todayRevenue",result.get("revenue"),"unitsSold",result.get("units"));}
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   @GetMapping("/promoter/sales") List<Map<String,Object>> promoterSales(HttpServletRequest r){return saleRecords(require(r,"PROMOTER").promoterId());}
@@ -246,30 +272,25 @@ class ApiController {
   }
 
   @Transactional @DeleteMapping("/admin/sales/{id}") void deleteSale(HttpServletRequest request,@PathVariable String id){Principal admin=require(request,"ADMIN");var sales=all("SELECT status,location_id AS \"locationId\",deleted_at AS \"deletedAt\" FROM sales WHERE id=? FOR UPDATE",id);if(sales.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale not found.");var sale=sales.get(0);if(sale.get("deletedAt")!=null)throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Sale was already deleted.");if("CONFIRMED".equals(sale.get("status"))){String location=Objects.toString(sale.get("locationId"),"");if(location.isBlank())throw new ResponseStatusException(HttpStatus.CONFLICT,"This older sale has no recorded kiosk, so its stock cannot be restored safely. Reconcile its stock location before deleting it.");var items=new PackSalesService(db).historyItems(id);if(items.isEmpty())throw new ResponseStatusException(HttpStatus.CONFLICT,"This sale has no item details, so its stock cannot be restored safely.");var restored=PackContents.stockQuantities(items);for(var entry:restored.entrySet()){if(!all("SELECT id FROM products WHERE id=?",entry.getKey()).isEmpty()){db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?) ON CONFLICT(product_id,location_id) DO UPDATE SET stock=product_location_stock.stock+EXCLUDED.stock",entry.getKey(),location,entry.getValue());}}}if(db.update("UPDATE sales SET deleted_at=?,deleted_by=? WHERE id=? AND deleted_at IS NULL",LocalDateTime.now(ZoneOffset.UTC),admin.login(),id)!=1)throw new ResponseStatusException(HttpStatus.CONFLICT,"Sale changed while it was being deleted. Refresh and try again.");}
-  @GetMapping("/admin/attendance") List<Map<String,Object>> adminPresence(HttpServletRequest request) {
-    require(request, "ADMIN");
-    var records = new ArrayList<Map<String,Object>>();
-    for (var row : all("SELECT r.*,p.name FROM presence_reports r JOIN promoters p ON p.id=r.promoter_id")) {
-      LocalDateTime start = ((java.sql.Timestamp) row.get("checked_in_at")).toLocalDateTime();
-      LocalDateTime end = row.get("checked_out_at") == null ? null : ((java.sql.Timestamp) row.get("checked_out_at")).toLocalDateTime();
-      var record = new HashMap<String,Object>();
-      record.put("id", row.get("id"));
-      record.put("recordType", "Self-reported presence");
-      record.put("promoter", row.get("name"));
-      record.put("location", row.get("location_name"));
-      record.put("date", start.toLocalDate().toString());
-      record.put("arrival", start.toString());
-      record.put("departure", end == null ? "" : end.toString());
-      record.put("verifiedMinutes", 0);
-      record.put("reportedMinutes", end == null ? 0 : Duration.between(start, end).toMinutes());
-      record.put("status", end == null ? "Checked in" : "Reported");
-      record.put("reason", "Candidate-reported presence; not GPS verified");
-      records.add(record);
-    }
-    records.addAll(locationEvidence.adminRecords());
-    records.sort(Comparator.comparing(record -> record.get("date").toString(), Comparator.reverseOrder()));
-    return records;
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/attendance")
+  List<Map<String,Object>> adminPresence(HttpServletRequest request,
+      @RequestParam(required=false) @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate from,
+      @RequestParam(required=false) @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate to,
+      @RequestParam(required=false) String promoterId) {
+    require(request,"ADMIN");
+    LocalDate until=to==null ? LocalDate.now(ZoneId.of("Asia/Kolkata")) : to;
+    return new AttendanceDayService(db).days(from==null ? until.minusDays(6) : from,until,promoterId);
   }
+
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/attendance/{promoterId}/{day}")
+  Map<String,Object> attendanceDetails(HttpServletRequest request,@PathVariable String promoterId,
+      @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
+    require(request,"ADMIN");
+    return new AttendanceDayService(db).detail(promoterId,day);
+  }
+
   @Transactional @PostMapping("/admin/products") Map<String,Object> addProduct(HttpServletRequest r,@RequestBody Map<String,Object>b){require(r,"ADMIN");String id=id();productPricing.save(id,b,true);return adminProduct(id);}
   @Transactional @PatchMapping("/admin/products/{id}") Map<String,Object> editProduct(HttpServletRequest r,@PathVariable String id,@RequestBody Map<String,Object>b){require(r,"ADMIN");productPricing.save(id,b,false);return adminProduct(id);}
   private static int stockValue(Object raw) {

@@ -98,10 +98,14 @@ class SalesImportService {
       LocalDateTime end = presence.path("checkedOutAtUtc").isNull() || presence.path("checkedOutAtUtc").isMissingNode()
           ? null : timestamp(presence.path("checkedOutAtUtc").asText());
       if (end != null && end.isBefore(start)) throw invalid("Checkout cannot precede check-in.");
+      String attendanceDay=new AttendanceDayRepository(database).ensure(grant.promoterId(),start.toInstant(ZoneOffset.UTC),
+          AttendanceDayRepository.issued(mapper.convertValue(grant.profile(),Map.class)));
+      if(row.get("attendance_day_id")!=null && !attendanceDay.equals(row.get("attendance_day_id")))
+        throw invalid("Presence record does not match its attendance day.");
       var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE promoter_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
       if (existing.isEmpty()) {
-        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at) VALUES(?,?,?,?,?,?,?,?)", id(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
-            required(grant.profile().path("locationName").asText(), "location name", 160), start, end);
+        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?)", id(), sourceId, row.get("access_id"), grant.promoterId(), locationId,
+            required(grant.profile().path("locationName").asText(), "location name", 160), start, end,attendanceDay);
         presenceAdded++;
       } else {
         var match = existing.get(0);
@@ -120,11 +124,20 @@ class SalesImportService {
     }
     for (var row : backup.getOrDefault("kiosk_export_location_events", List.of())) {
       String promoterId;
+      Map<String,Object> assignment=null;
       boolean trustedAccess = row.get("access_id") != null;
-      if (trustedAccess) promoterId = grant(row).promoterId();
+      if (trustedAccess) {
+        Grant issued=grant(row);
+        promoterId=issued.promoterId();
+        assignment=mapper.convertValue(issued.profile(),Map.class);
+      }
       else {
         promoterId = required(row.get("owner_id"), "promoter ID", 36);
-        if (database.queryForList("SELECT id FROM promoters WHERE id=?", promoterId).isEmpty()) throw invalid("A GPS sample without an admin access file must match an existing promoter.");
+        if (database.queryForList("SELECT id FROM promoters WHERE id=?", promoterId).isEmpty()) {
+          var users=database.queryForList("SELECT promoter_id FROM app_users WHERE id=? AND role='PROMOTER'",promoterId);
+          if(users.isEmpty()) throw invalid("A GPS sample without an admin access file must match an existing promoter.");
+          promoterId=users.get(0).get("promoter_id").toString();
+        }
       }
       String eventId = required(row.get("event_id"), "location event ID", 36);
       if (!database.queryForList("SELECT event_id FROM location_events WHERE event_id=?", eventId).isEmpty()) {
@@ -133,6 +146,8 @@ class SalesImportService {
       }
       Map<String, Object> event = new HashMap<>();
       event.put("eventId", eventId);
+      if(row.get("attendance_day_id")!=null) event.put("attendanceDayId",row.get("attendance_day_id"));
+      if(row.get("location_id")!=null) event.put("locationId",row.get("location_id"));
       event.put("capturedAt", required(row.get("captured_at_utc"), "location timestamp", 64));
       event.put("latitude", row.get("latitude"));
       event.put("longitude", row.get("longitude"));
@@ -143,7 +158,7 @@ class SalesImportService {
       event.put("sequence", row.get("sequence_number"));
       event.put("trustedAccess", trustedAccess);
       if (!trustedAccess) event.put("source", "OFFLINE_IMPORT");
-      Map<String, Object> result = locationEvidence.record(promoterId, event);
+      Map<String, Object> result = locationEvidence.record(promoterId, event,assignment);
       if ("DUPLICATE_SEQUENCE".equals(result.get("status"))) locationSamplesSkipped++;
       else locationSamplesAdded++;
     }

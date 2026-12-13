@@ -19,13 +19,18 @@ class LocationEvidenceService {
 
   LocationEvidenceService(JdbcTemplate database) { this.database = database; }
 
-  Map<String, Object> record(String promoterId, Map<String, ?> event) {
+  Map<String,Object> record(String promoterId,Map<String,?> event) { return record(promoterId,event,null); }
+
+  Map<String, Object> record(String promoterId, Map<String, ?> event,Map<String,Object> issued) {
     String eventId = required(event.get("eventId"), "event ID", 36);
     String deviceId = required(event.get("deviceId"), "device ID", 120);
     long sequence = integer(event.get("sequence"), "sequence");
     if (sequence < 1) throw invalid("Sequence must be positive.");
-    var existing = database.queryForList("SELECT status FROM location_events WHERE event_id=?", eventId);
-    if (!existing.isEmpty()) return Map.of("eventId", eventId, "status", existing.get(0).get("status"));
+    var existing = database.queryForList("SELECT promoter_id,status FROM location_events WHERE event_id=?", eventId);
+    if (!existing.isEmpty()) {
+      if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw invalid("Event ID belongs to another promoter.");
+      return Map.of("eventId",eventId,"status",existing.get(0).get("status"));
+    }
     var reused = database.queryForList("SELECT event_id,status FROM location_events WHERE promoter_id=? AND device_id=? AND sequence_number=?", promoterId, deviceId, sequence);
     if (!reused.isEmpty()) return Map.of("eventId", eventId, "status", "DUPLICATE_SEQUENCE");
 
@@ -41,10 +46,22 @@ class LocationEvidenceService {
     Instant capturedInstant = capturedAt.toInstant(ZoneOffset.UTC);
     if (capturedInstant.isAfter(Instant.now().plus(MAX_FUTURE_SKEW))) throw invalid("Location sample time is in the future.");
 
-    Map<String, Object> promoter = one("SELECT latitude,longitude,geofence_radius_meters AS \"radius\",CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoters WHERE id=?", promoterId);
+    Map<String, Object> promoter = one("SELECT location_id,location,target_hours,latitude,longitude,geofence_radius_meters AS \"radius\",CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoter_details WHERE id=?", promoterId);
+    if(issued!=null) {
+      var snapshot=new HashMap<String,Object>();
+      snapshot.put("location_id",issued.get("locationId"));snapshot.put("location",issued.get("locationName"));
+      snapshot.put("latitude",issued.get("latitude"));snapshot.put("longitude",issued.get("longitude"));
+      snapshot.put("radius",issued.getOrDefault("geofenceRadiusMeters",10));
+      snapshot.put("shiftStart",issued.getOrDefault("shiftStartsAt","09:00"));
+      snapshot.put("shiftEnd",issued.getOrDefault("shiftEndsAt","17:00"));
+      snapshot.put("timezone",issued.getOrDefault("shiftTimezone","Asia/Kolkata"));
+      snapshot.put("target_minutes",issued.getOrDefault("expectedMinutes",480));
+      promoter=snapshot;
+    }
     String status;
     Double distance = null;
     if (mocked) status = "MOCK_LOCATION";
+    else if (event.get("locationId")!=null && !Objects.equals(event.get("locationId"),promoter.get("location_id"))) status="LOCATION_ASSIGNMENT_CHANGED";
     else if (!(promoter.get("latitude") instanceof Number kioskLat) || !(promoter.get("longitude") instanceof Number kioskLon)) status = "LOCATION_UNCONFIGURED";
     else {
       distance = distanceMeters(kioskLat.doubleValue(), kioskLon.doubleValue(), latitude, longitude);
@@ -56,107 +73,25 @@ class LocationEvidenceService {
       else status = "WITHIN_GEOFENCE";
     }
     if (Boolean.FALSE.equals(event.get("trustedAccess")) && "WITHIN_GEOFENCE".equals(status)) status = "IMPORTED_UNVERIFIED";
+    String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,capturedInstant,promoter);
+    if(event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
+      throw invalid("GPS event does not match its attendance day.");
     try {
-      database.update("INSERT INTO location_events(event_id,promoter_id,captured_at,status,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,distance_meters) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-          eventId, promoterId, capturedAt, status, latitude, longitude, accuracy, source, mocked, deviceId, sequence, distance);
+      int inserted=database.update("INSERT INTO location_events(event_id,promoter_id,captured_at,status,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,distance_meters,location_id,location_name,shift_starts_at,shift_ends_at,shift_timezone,target_minutes,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+          eventId, promoterId, capturedAt, status, latitude, longitude, accuracy, source, mocked, deviceId, sequence, distance,promoter.get("location_id"),promoter.get("location"),time(promoter.get("shiftStart")),time(promoter.get("shiftEnd")),zone(promoter.get("timezone")).getId(),promoter.containsKey("target_minutes") ? ((Number)promoter.get("target_minutes")).intValue() : ((Number)promoter.get("target_hours")).intValue()*60,attendanceDay);
+      if(inserted==0) return Map.of("eventId",eventId,"status","DUPLICATE_SEQUENCE");
     } catch (DuplicateKeyException duplicate) {
       return Map.of("eventId", eventId, "status", "DUPLICATE_SEQUENCE");
     }
-    return Map.of("eventId", eventId, "status", status);
+    return Map.of("eventId",eventId,"status",status,"attendanceDayId",attendanceDay);
   }
 
-  Map<String, Object> today(String promoterId) {
-    var settings = one("SELECT location_id,target_hours,CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoters WHERE id=?", promoterId);
-    ZoneId zone = zone(settings.get("timezone"));
-    LocalDateTime localNow = LocalDateTime.now(zone);
-    return summary(promoterId, workDate(localNow, time(settings.get("shiftStart")), time(settings.get("shiftEnd"))), settings);
+  Map<String,Object> today(String promoterId) {
+    return new AttendanceDayService(database).today(promoterId);
   }
 
-  List<Map<String, Object>> history(String promoterId) {
-    var settings = one("SELECT location_id,target_hours,CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoters WHERE id=?", promoterId);
-    ZoneId zone = zone(settings.get("timezone"));
-    LocalDate today = LocalDate.now(zone);
-    var dates = database.queryForList("SELECT DISTINCT captured_at FROM location_events WHERE promoter_id=? AND captured_at>=? ORDER BY captured_at DESC", promoterId, Timestamp.valueOf(today.minusDays(90).atStartOfDay().atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()));
-    Set<LocalDate> days = new TreeSet<>(Comparator.reverseOrder());
-    LocalTime shiftStart = time(settings.get("shiftStart"));
-    LocalTime shiftEnd = time(settings.get("shiftEnd"));
-    for (var row : dates) days.add(workDate(timestampValue(row.get("captured_at")).toInstant(ZoneOffset.UTC).atZone(zone).toLocalDateTime(), shiftStart, shiftEnd));
-    return days.stream().map(day -> summary(promoterId, day, settings)).toList();
-  }
-
-  List<Map<String, Object>> adminRecords() {
-    var records = new ArrayList<Map<String, Object>>();
-    for (var row : database.queryForList("SELECT e.event_id,e.promoter_id,p.name AS promoter,p.location,p.shift_timezone AS \"timezone\",CAST(p.shift_starts_at AS TEXT) AS \"shiftStart\",CAST(p.shift_ends_at AS TEXT) AS \"shiftEnd\",e.captured_at,e.latitude,e.longitude,e.accuracy_meters,e.distance_meters,e.status,e.source,e.device_id,e.sequence_number FROM location_events e JOIN promoter_details p ON p.id=e.promoter_id WHERE e.captured_at IS NOT NULL ORDER BY e.captured_at DESC")) {
-      LocalDateTime captured = timestampValue(row.get("captured_at"));
-      Map<String, Object> record = new HashMap<>();
-      record.put("id", "gps-" + row.get("event_id"));
-      record.put("recordType", "15-minute GPS sample");
-      record.put("promoter", row.get("promoter"));
-      record.put("location", row.get("location"));
-      ZoneId zone = zone(row.get("timezone"));
-      LocalDateTime localCaptured = captured.toInstant(ZoneOffset.UTC).atZone(zone).toLocalDateTime();
-      record.put("date", workDate(localCaptured, time(row.get("shiftStart")), time(row.get("shiftEnd"))).toString());
-      record.put("capturedAt", localCaptured.toString().replace('T', ' '));
-      record.put("latitude", row.get("latitude"));
-      record.put("longitude", row.get("longitude"));
-      record.put("accuracyMeters", row.get("accuracy_meters"));
-      record.put("distanceMeters", row.get("distance_meters"));
-      record.put("arrival", "");
-      record.put("departure", "");
-      record.put("reportedMinutes", 0);
-      record.put("verifiedMinutes", "WITHIN_GEOFENCE".equals(row.get("status")) ? SAMPLE_MINUTES : 0);
-      record.put("status", row.get("status"));
-      record.put("reason", "source=" + row.get("source") + ", device=" + row.get("device_id") + ", sequence=" + row.get("sequence_number"));
-      records.add(record);
-    }
-    return records;
-  }
-
-  private Map<String, Object> summary(String promoterId, LocalDate day, Map<String, Object> settings) {
-    ZoneId zone = zone(settings.get("timezone"));
-    LocalTime shiftStart = time(settings.get("shiftStart"));
-    LocalTime shiftEnd = time(settings.get("shiftEnd"));
-    ZonedDateTime start = day.atTime(shiftStart).atZone(zone);
-    ZonedDateTime end = day.atTime(shiftEnd).atZone(zone);
-    if (!shiftEnd.isAfter(shiftStart)) end = end.plusDays(1);
-    LocalDateTime fromUtc = start.withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
-    LocalDateTime untilUtc = end.withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
-    var samples = database.queryForList("SELECT captured_at,status FROM location_events WHERE promoter_id=? AND captured_at>=? AND captured_at<? ORDER BY captured_at", promoterId, Timestamp.valueOf(fromUtc), Timestamp.valueOf(untilUtc));
-    Set<Long> validSlots = new HashSet<>();
-    String lastStatus = samples.isEmpty() ? "NOT_STARTED" : "UNVERIFIED";
-    Instant first = null;
-    Instant last = null;
-    for (var sample : samples) {
-      String status = Objects.toString(sample.get("status"), "UNVERIFIED");
-      lastStatus = status;
-      if (!"WITHIN_GEOFENCE".equals(status)) continue;
-      Instant instant = timestampValue(sample.get("captured_at")).toInstant(ZoneOffset.UTC);
-      long minute = Duration.between(start.toInstant(), instant).toMinutes();
-      if (minute < 0) continue;
-      validSlots.add(minute / SAMPLE_MINUTES);
-      if (first == null || instant.isBefore(first)) first = instant;
-      if (last == null || instant.isAfter(last)) last = instant;
-    }
-    int scheduledMinutes = (int) Duration.between(start, end).toMinutes();
-    int expected = Math.min(scheduledMinutes, Math.max(0, ((Number) settings.get("target_hours")).intValue() * 60));
-    int verified = Math.min(expected, validSlots.size() * SAMPLE_MINUTES);
-    Instant now = Instant.now();
-    if (last != null && now.isAfter(last.plus(STALE_AFTER)) && now.isBefore(end.toInstant())) lastStatus = "LOCATION_STALE";
-    String dailyStatus = verified > 0 ? "PRESENT" : samples.isEmpty() ? "NOT_STARTED" : "UNVERIFIED";
-    Map<String, Object> result = new HashMap<>();
-    result.put("date", day.toString());
-    result.put("dailyStatus", dailyStatus);
-    result.put("presenceStatus", lastStatus);
-    result.put("firstArrival", first == null ? "" : first.toString());
-    result.put("lastDeparture", last == null ? "" : last.toString());
-    result.put("shiftStart", start.toInstant().toString());
-    result.put("shiftEnd", end.toInstant().toString());
-    result.put("verifiedSeconds", verified * 60);
-    result.put("achievementPercent", expected == 0 ? 0 : Math.min(100.0, verified * 100.0 / expected));
-    result.put("locationId", settings.get("location_id"));
-    result.put("expectedMinutes", expected);
-    result.put("sampleCount", samples.size());
-    return result;
+  List<Map<String,Object>> history(String promoterId) {
+    return new AttendanceDayService(database).history(promoterId);
   }
 
   static ZoneId zone(Object raw) {
@@ -191,6 +126,12 @@ class LocationEvidenceService {
     if (!shiftEnd.isAfter(shiftStart)) end = end.plusDays(1);
     boolean activePromoter = profile.get("status") == null || "Active".equalsIgnoreCase(Objects.toString(profile.get("status")));
     boolean configured = activePromoter && profile.get("locationId") != null && profile.get("latitude") instanceof Number && profile.get("longitude") instanceof Number;
+    ZonedDateTime windowEnd=end;
+    if(!windowEnd.toInstant().isAfter(now)) windowEnd=windowEnd.plusDays(1);
+    LocalDate windowStartDay=windowEnd.toLocalDate();
+    if(!shiftEnd.isAfter(shiftStart)) windowStartDay=windowStartDay.minusDays(1);
+    profile.put("trackingWindowStart",configured ? windowStartDay.atTime(shiftStart).atZone(zone).toInstant().toString() : "");
+    profile.put("trackingWindowEnd",configured ? windowEnd.toInstant().toString() : "");
     profile.put("trackingAuthorized", active && configured);
     profile.put("trackingAuthorizedUntil", active && configured ? end.toInstant().toString() : "");
     profile.put("serverTime", now.toString());
@@ -212,8 +153,8 @@ class LocationEvidenceService {
   }
 
   private static long integer(Object raw, String label) {
-    try { return raw instanceof Number number ? number.longValue() : Long.parseLong(Objects.toString(raw)); }
-    catch (NumberFormatException error) { throw invalid("A numeric " + label + " is required."); }
+    try { return raw instanceof Number number ? new java.math.BigDecimal(number.toString()).longValueExact() : Long.parseLong(Objects.toString(raw)); }
+    catch (NumberFormatException | ArithmeticException error) { throw invalid("A whole number " + label + " is required."); }
   }
 
   private static double number(Object raw, String label) {
