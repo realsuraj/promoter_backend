@@ -119,9 +119,15 @@ class AttendanceDayTest {
     assertEquals("REPORTED_UNVERIFIED",result.get("dailyStatus"));
   }
 
-  @Test void missingSamplesAreVisibleAndRangeIsBounded() {
+  @Test void emptyWorkDatesAreExcludedFromAttendanceHistoryAndAdminViews() {
     var service=at("2026-12-11T18:00:00Z");
-    var result=service.detail("p",day);
+    assertTrue(service.days(day,day,null).isEmpty());
+    preparePresence();
+    assertTrue(service.days(day,day,"p").isEmpty());
+    assertTrue(service.history("p").isEmpty());
+    var missing=assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> service.detail("p",day));
+    assertEquals(org.springframework.http.HttpStatus.NOT_FOUND,missing.getStatusCode());
+    var result=service.today("p");
     assertEquals("NO_VERIFIED_PRESENCE",result.get("dailyStatus"));assertEquals(32,result.get("missingIntervals"));
     assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> service.days(day.minusDays(93),day,null));
   }
@@ -153,8 +159,8 @@ class AttendanceDayTest {
     db.update("INSERT INTO presence_reports VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:00:00',NULL,'p/2026-12-11')");
     var service=at("2026-12-13T18:00:00Z");
     assertEquals(480L,service.detail("p",day).get("reportedMinutes"));
-    assertEquals(0L,service.detail("p",day.plusDays(2)).get("reportedMinutes"));
-    assertTrue(((List<?>)service.detail("p",day.plusDays(2)).get("presenceReports")).isEmpty());
+    assertEquals(0L,service.today("p").get("reportedMinutes"));
+    assertTrue(service.days(day.plusDays(2),day.plusDays(2),null).isEmpty());
     assertTrue(service.days(day.plusDays(1),day.plusDays(1),null).isEmpty());
   }
 }

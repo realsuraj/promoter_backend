@@ -17,8 +17,8 @@ final class CsvBackupReader {
       "presence_id", "presence_json", "event_id", "captured_at_utc", "latitude", "longitude", "accuracy_meters", "source", "mock_location", "device_id", "sequence_number");
   private static final Map<String, List<String>> FIELDS = Map.of(
       "sales", List.of("owner_id", "access_id", "sale_id", "server_transaction_id", "created_at_utc", "status", "items_json"),
-      "presence", List.of("owner_id", "access_id", "presence_id", "presence_json"),
-      "location_event", List.of("owner_id", "access_id", "event_id", "captured_at_utc", "latitude", "longitude", "accuracy_meters", "source", "mock_location", "device_id", "sequence_number"));
+      "presence", List.of("owner_id", "access_id", "presence_id", "presence_json", "attendance_day_id"),
+      "location_event", List.of("owner_id", "access_id", "event_id", "captured_at_utc", "latitude", "longitude", "accuracy_meters", "source", "mock_location", "device_id", "sequence_number", "attendance_day_id", "location_id"));
 
   static Map<String, List<Map<String, String>>> read(List<MultipartFile> files) throws IOException {
     if (files.size() != 1) throw invalid("Select one CSV file containing sales, presence, and location records.");
@@ -34,22 +34,50 @@ final class CsvBackupReader {
           .decode(ByteBuffer.wrap(bytes)).toString().replaceFirst("^\\uFEFF", "");
     } catch (CharacterCodingException error) { throw invalid("CSV files must use UTF-8."); }
     List<List<String>> records = parse(csv);
-    if (records.isEmpty() || !records.get(0).equals(COLUMNS)) throw invalid("Unexpected CSV columns. Select a Kiosk sales and presence CSV export.");
+    if (records.isEmpty()) throw invalid("CSV file is empty.");
+    List<String> header=records.get(0);
+    var accepted=new HashSet<>(COLUMNS);
+    accepted.addAll(List.of("presence_status", "distance_meters", "attendance_day_id", "location_id", "work_date"));
+    if (new HashSet<>(header).size()!=header.size() || !header.containsAll(COLUMNS) || !accepted.containsAll(header))
+      throw invalid("Unexpected CSV columns. Select a Kiosk sales and presence CSV export.");
     Map<String, List<Map<String, String>>> result = new HashMap<>();
     FIELDS.keySet().forEach(type -> result.put(table(type), new ArrayList<>()));
+    var parents = new HashMap<String, String>();
+    var children = new HashMap<String, String>();
     for (int i = 1; i < records.size(); i++) {
       List<String> record = records.get(i);
       if (record.size() == 1 && record.get(0).isEmpty()) continue;
-      if (record.size() != COLUMNS.size()) throw invalid("CSV row " + (i + 1) + " has an unexpected number of columns.");
+      if (record.size() != header.size()) throw invalid("CSV row " + (i + 1) + " has an unexpected number of columns.");
       Map<String, String> values = new HashMap<>();
-      for (int j = 0; j < COLUMNS.size(); j++) values.put(COLUMNS.get(j), record.get(j).isEmpty() ? null : record.get(j));
+      for (int j = 0; j < header.size(); j++) values.put(header.get(j), record.get(j).isEmpty() ? null : record.get(j));
       String type = values.get("record_type");
+      String dayId = values.get("attendance_day_id");
+      String ownerId = values.get("owner_id");
+      if ("attendance_day".equals(type)) {
+        String workDate = values.get("work_date");
+        try {
+          if (workDate == null || !java.time.LocalDate.parse(workDate).toString().equals(workDate))
+            throw invalid("Invalid attendance work date.");
+        } catch (java.time.DateTimeException error) {
+          throw invalid("Invalid attendance work date.");
+        }
+        if (ownerId == null || !Objects.equals(dayId, ownerId + "/" + workDate) || parents.putIfAbsent(dayId, ownerId) != null)
+          throw invalid("Invalid or duplicate attendance day.");
+        continue;
+      }
       List<String> fields = FIELDS.get(type);
       if (fields == null) throw invalid("CSV row " + (i + 1) + " has an unknown record_type.");
+      if (dayId != null && fields.contains("attendance_day_id")) {
+        if (ownerId == null || !dayId.startsWith(ownerId + "/"))
+          throw invalid("Attendance record belongs to a different promoter.");
+        children.put(dayId, ownerId);
+      }
       Map<String, String> row = new HashMap<>();
       for (String field : fields) row.put(field, values.get(field));
       result.get(table(type)).add(row);
     }
+    if (!parents.equals(children))
+      throw invalid("Each linked attendance record must have a matching day in the CSV.");
     return result;
   }
 

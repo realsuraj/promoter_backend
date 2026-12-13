@@ -181,6 +181,36 @@ class SalesImportTest {
     assertEquals(8, stock());
   }
 
+  @Test void mobileCsvLinksPunchAndGpsToOneDayAndReimportsSafely() throws Exception {
+    var snapshot=List.of(
+        "record_type,owner_id,access_id,sale_id,server_transaction_id,created_at_utc,status,items_json,presence_id,presence_json,event_id,captured_at_utc,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,presence_status,distance_meters,attendance_day_id,location_id,work_date".split(","));
+    String day="promoter/2026-12-11";
+    String csv=String.join(",",snapshot)+"\n"
+        + csvRow(snapshot,Map.of("record_type","attendance_day","owner_id","promoter","attendance_day_id",day,"work_date","2026-12-11"))
+        + csvRow(snapshot,Map.of("record_type","presence","owner_id","promoter","access_id",accessId,
+            "presence_id","punch","attendance_day_id",day,"presence_json",
+            "{\"locationId\":\"location\",\"checkedInAtUtc\":\"2026-12-11T09:00:00Z\"}"))
+        + csvRow(snapshot,Map.ofEntries(Map.entry("record_type","location_event"),Map.entry("owner_id","promoter"),
+            Map.entry("access_id",accessId),Map.entry("event_id","fix"),Map.entry("captured_at_utc","2026-12-11T09:15:00Z"),
+            Map.entry("latitude","19.5"),Map.entry("longitude","72.5"),Map.entry("accuracy_meters","5"),Map.entry("source","GPS"),
+            Map.entry("mock_location","false"),Map.entry("device_id","phone"),Map.entry("sequence_number","1"),
+            Map.entry("attendance_day_id",day),Map.entry("location_id","location"),Map.entry("presence_status","IN")));
+    var parsed=CsvBackupReader.read(List.of(new MockMultipartFile("files","return.csv","text/csv",csv.getBytes(StandardCharsets.UTF_8))));
+    assertEquals(1,service.importBackup(parsed).get("locationSamplesAdded"));
+    assertEquals(1,service.importBackup(parsed).get("locationSamplesSkipped"));
+    assertEquals(1,count("attendance_days"));
+    assertEquals(day,database.queryForObject("SELECT attendance_day_id FROM location_events",String.class));
+    assertEquals(day,database.queryForObject("SELECT attendance_day_id FROM presence_reports",String.class));
+    String withoutParent=csv.lines().filter(line -> !line.startsWith("\"attendance_day\"")).collect(java.util.stream.Collectors.joining("\n"));
+    assertThrows(IllegalArgumentException.class,() -> CsvBackupReader.read(List.of(
+        new MockMultipartFile("files","return.csv","text/csv",withoutParent.getBytes(StandardCharsets.UTF_8)))));
+  }
+
+  private String csvRow(List<String> headers, Map<String,String> values) {
+    return headers.stream().map(key -> "\"" + values.getOrDefault(key,"").replace("\"","\"\"") + "\"")
+        .collect(java.util.stream.Collectors.joining(","))+"\n";
+  }
+
   @Test void newerAccessFilesAcknowledgeImportedSales() throws Exception {
     service.importBackup(backup());
     var next = decrypt(access.issue("promoter", "new-password", List.of("product")), "new-password");

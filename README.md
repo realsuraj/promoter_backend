@@ -1,4 +1,4 @@
-﻿# Kiosk Java API
+# Kiosk Java API
 
 Spring Boot 3 service for the Flutter promoter app and React kiosk admin. Java 17 or newer and PostgreSQL 14+ are required. The Maven Wrapper downloads and runs the project's pinned Maven version automatically.
 
@@ -128,10 +128,12 @@ Only a SUPER_ADMIN can use `GET /api/v1/admin/admins` and `POST /api/v1/admin/ad
 
 ## Daily attendance and interval evidence
 
-`GET /admin/attendance?from=YYYY-MM-DD&to=YYYY-MM-DD&promoterId=...` lists daily summaries for a range of up to 93 days. Days with evidence and the current work date of active promoters are included. Historical dates without evidence are not assumed to be absences. `GET /admin/attendance/{promoterId}/{date}` returns every scheduled 15-minute interval, the original fixes, receipt times, accuracy, distance, source, device sequence, missing intervals and reported punch times.
+`GET /admin/attendance?from=YYYY-MM-DD&to=YYYY-MM-DD&promoterId=...` lists daily summaries for a range of up to 93 days. Days with a recorded GPS fix or punch are included. Historical dates without evidence are not assumed to be absences. `GET /admin/attendance/{promoterId}/{date}` returns every scheduled 15-minute interval, the original fixes, receipt times, accuracy, distance, source, device sequence, missing intervals and reported punch times.
 
 Full day requires the assigned target minutes. Half day requires at least half the target. Positive attendance below half is Partial. Each interval uses its latest accepted fix, so repeated fixes and multiple devices cannot multiply credit. Missing, outside-kiosk, low-accuracy, mock and untrusted fixes add no verified time. The current interval is capped to elapsed minutes, and short final intervals use their actual duration. Extra verified time beyond the target remains visible and progress is capped at 100 percent. These are sampled GPS attendance estimates, not proof of continuous presence between fixes.
 
 Work dates use the assigned time zone and the starting date for overnight shifts. V4 snapshots assignment names, schedule and target on new samples so later edits do not rewrite those days. Older evidence without snapshots uses the current assignment because the previous settings were not recorded. Original received times are unknown for pre-V4 evidence. Reported punch intervals are merged and displayed separately without creating GPS credit.
 
 Online promoter profiles include a shift-limited `locationUploadToken`. It authorizes only POST `/promoter/location-events/batch`, is checked against the existing active session, and is invalid for sales, passwords, profiles and admin routes. Android uses it to upload durable queued fixes while Flutter is closed, retrying when connectivity returns. Offline file-only sessions continue to use CSV export/import.
+
+V5 links GPS fixes and reported punches to one attendance day per promoter and work date. Older stored evidence is linked during migration. New mobile presence CSV files contain an attendance_day row and linked punch and GPS rows. Older mobile CSV files still import. The backend uses the issued or current assignment and the raw evidence to calculate attendance.

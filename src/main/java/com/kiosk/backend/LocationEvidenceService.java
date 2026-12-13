@@ -74,7 +74,7 @@ class LocationEvidenceService {
     }
     if (Boolean.FALSE.equals(event.get("trustedAccess")) && "WITHIN_GEOFENCE".equals(status)) status = "IMPORTED_UNVERIFIED";
     String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,capturedInstant,promoter);
-    if(event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
+    if(issued!=null && event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
       throw invalid("GPS event does not match its attendance day.");
     try {
       int inserted=database.update("INSERT INTO location_events(event_id,promoter_id,captured_at,status,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,distance_meters,location_id,location_name,shift_starts_at,shift_ends_at,shift_timezone,target_minutes,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",

@@ -22,8 +22,8 @@ final class AttendanceDayRepository {
         INSERT INTO attendance_days(id,promoter_id,work_date,location_id,location_name,timezone,shift_start,shift_end,target_minutes)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
         """,id,promoterId,java.sql.Date.valueOf(day),assignment.get("location_id"),assignment.get("location"),zone.getId(),
-        Timestamp.from(day.atTime(starts).atZone(zone).toInstant()),
-        Timestamp.from((ends.isAfter(starts) ? day : day.plusDays(1)).atTime(ends).atZone(zone).toInstant()),target);
+        Timestamp.valueOf(day.atTime(starts).atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()),
+        Timestamp.valueOf((ends.isAfter(starts) ? day : day.plusDays(1)).atTime(ends).atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()),target);
     return id;
   }
 
