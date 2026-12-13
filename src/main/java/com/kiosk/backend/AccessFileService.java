@@ -37,7 +37,13 @@ class AccessFileService {
     if (productIds == null || productIds.isEmpty() || new HashSet<>(productIds).size() != productIds.size()) {
       throw new IllegalArgumentException("Select at least one product, without duplicates.");
     }
-    var profiles = database.queryForList("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\" FROM promoter_details WHERE id=? AND status='Active'", promoterId);
+    var profiles = database.queryForList("""
+        SELECT id,employee_code AS "employeeCode",name AS "fullName",mobile,email,location_id AS "locationId",
+               location AS "locationName",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
+               target_hours*60 AS "expectedMinutes",CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",
+               CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
+               presence_interval_minutes AS "presenceIntervalMinutes" FROM promoter_details WHERE id=? AND status='Active'
+        """, promoterId);
     if (profiles.isEmpty()) throw new IllegalArgumentException("Choose an active candidate.");
     Map<String, Object> profile = new HashMap<>(profiles.get(0));
     if (Objects.toString(profile.get("locationName"), "").isBlank()) throw new IllegalArgumentException("Assign the candidate a kiosk/location before exporting.");

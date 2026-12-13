@@ -29,7 +29,7 @@ class SalesImportController {
 
   @Transactional
   @PostMapping(value = "/sales", consumes = "multipart/form-data")
-  Map<String, Integer> importSales(HttpServletRequest request, @RequestParam("files") List<MultipartFile> files) {
+  Map<String, Object> importSales(HttpServletRequest request, @RequestParam("files") List<MultipartFile> files) {
     Principal principal = (Principal) request.getAttribute("principal");
     if (principal == null || !AccessRoles.isAdmin(principal.role())) {
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
@@ -45,8 +45,11 @@ class SalesImportController {
       details.put("totals", result);
       details.put("changedRecords", changes.records());
       details.put("additionalChangedRecords", changes.omitted());
+      details.put("workDates", changes.workDates());
       audit.record(principal, IMPORT, MOBILE_IMPORT, null, name, details);
-      return result;
+      var response = new LinkedHashMap<String, Object>(result);
+      response.put("workDates", changes.workDates());
+      return response;
     } catch (IllegalArgumentException | IOException error) {
       details.put("reason", "The CSV could not be read or contained invalid data.");
       audit.rejectedImport(principal, name, details);

@@ -166,11 +166,30 @@ class ApiController {
     if(location.isBlank()) throw new ResponseStatusException(HttpStatus.CONFLICT,"Assign a kiosk before loading its inventory.");
     return productPricing.mobileCatalog(location,null);
   }
-  @GetMapping("/promoter/profile") Map<String,Object> profile(HttpServletRequest r){Principal p=require(r,"PROMOTER");Map<String,Object> m=one("SELECT id,employee_code AS \"employeeCode\",name AS \"fullName\",mobile,email,location_id AS \"locationId\",location AS \"locationName\",latitude,longitude,geofence_radius_meters AS \"geofenceRadiusMeters\",target_hours*60 AS \"expectedMinutes\",CAST(shift_starts_at AS TEXT) AS \"shiftStartsAt\",CAST(shift_ends_at AS TEXT) AS \"shiftEndsAt\",shift_timezone AS \"shiftTimezone\",status FROM promoter_details WHERE id=?",p.promoterId());m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);LocationEvidenceService.applyTrackingAuthorization(m,Instant.now());
-    if(!Objects.toString(m.get("trackingWindowEnd"),"").isBlank())
-      m.put("locationUploadToken",tokens.locationUploadToken(r.getHeader("Authorization").substring(7),
-          Instant.parse(m.get("trackingWindowStart").toString()),Instant.parse(m.get("trackingWindowEnd").toString())));
-    return m;}
+  @GetMapping("/promoter/profile") Map<String,Object> profile(HttpServletRequest r) {
+    Principal p=require(r,"PROMOTER");
+    Map<String,Object> m=one("""
+        SELECT id,employee_code AS "employeeCode",name AS "fullName",mobile,email,location_id AS "locationId",
+               location AS "locationName",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
+               target_hours*60 AS "expectedMinutes",CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",
+               CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
+               presence_interval_minutes AS "presenceIntervalMinutes",status FROM promoter_details WHERE id=?
+        """,p.promoterId());
+    m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);
+    Instant now=Instant.now();
+    LocationEvidenceService.applyTrackingAuthorization(m,now);
+    if(!Objects.toString(m.get("trackingWindowEnd"),"").isBlank()) {
+      Instant from=Instant.parse(m.get("trackingWindowStart").toString());
+      LocalDate date=LocalDate.ofInstant(from,LocationEvidenceService.zone(m.get("shiftTimezone")));
+      var recorded=all("SELECT presence_interval_minutes FROM attendance_days WHERE promoter_id=? AND work_date=?",
+          p.promoterId(),java.sql.Date.valueOf(date));
+      if(!recorded.isEmpty()) m.put("presenceIntervalMinutes",recorded.get(0).get("presence_interval_minutes"));
+    }
+    Instant uploadWindow=now.truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+    m.put("locationUploadToken",tokens.locationUploadToken(r.getHeader("Authorization").substring(7),
+        uploadWindow,uploadWindow.plus(Duration.ofHours(25))));
+    return m;
+  }
   @GetMapping("/promoter/dashboard") Map<String,Object> dashboard(HttpServletRequest r){Principal p=require(r,"PROMOTER");var result=one("SELECT COALESCE(SUM(s.total_amount),0) AS revenue, COALESCE(SUM((SELECT COALESCE(SUM(quantity),0) FROM sale_items i WHERE i.sale_id=s.id)),0) AS units FROM sales s JOIN promoters p ON p.id=s.promoter_id WHERE s.promoter_id=? AND s.status='CONFIRMED' AND s.deleted_at IS NULL AND CAST((s.created_at AT TIME ZONE 'UTC' AT TIME ZONE p.shift_timezone) AS DATE)=CAST((CURRENT_TIMESTAMP AT TIME ZONE p.shift_timezone) AS DATE)",p.promoterId());return Map.of("todayRevenue",result.get("revenue"),"unitsSold",result.get("units"));}
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   @GetMapping("/promoter/sales") List<Map<String,Object>> promoterSales(HttpServletRequest r){return saleRecords(require(r,"PROMOTER").promoterId());}
@@ -260,7 +279,7 @@ class ApiController {
       SELECT id,employee_code AS "employeeCode",name,mobile,email,location,location_id AS "locationId",
              latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",target_hours AS "targetHours",
              CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",
-             shift_timezone AS "shiftTimezone",status FROM promoter_details
+             shift_timezone AS "shiftTimezone",presence_interval_minutes AS "presenceIntervalMinutes",status FROM promoter_details
       """;
 
   @GetMapping("/admin/promoters")
@@ -336,6 +355,20 @@ class ApiController {
       @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
     require(request,"ADMIN");
     return new AttendanceDayService(db).detail(promoterId,day);
+  }
+
+  @Transactional
+  @DeleteMapping("/admin/attendance/{promoterId}/{day}")
+  @ResponseStatus(HttpStatus.NO_CONTENT)
+  void deleteAttendance(HttpServletRequest request,@PathVariable String promoterId,
+      @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
+    Principal actor=require(request,"ADMIN");
+    var deleted=new AttendanceDayService(db).deleteEvidence(promoterId,day);
+    if(deleted.gpsFixes()+deleted.punches()>0) {
+      String name=db.queryForObject("SELECT name FROM promoters WHERE id=?",String.class,promoterId);
+      audit.record(actor,DELETE,ATTENDANCE,promoterId+"/"+day,name+" · "+day,
+          Map.of("gpsFixes",deleted.gpsFixes(),"reportedPunches",deleted.punches()));
+    }
   }
 
   @Transactional @PostMapping("/admin/products")
@@ -531,23 +564,37 @@ class ApiController {
     } catch (RuntimeException error) {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Target hours must be a whole number from 1 to 24.");
     }
+    int interval;
+    try {
+      interval = new BigDecimal(Objects.toString(fields.getOrDefault("presenceIntervalMinutes",
+          LocationEvidenceService.DEFAULT_PRESENCE_INTERVAL))).intValueExact();
+      if (!LocationEvidenceService.PRESENCE_INTERVALS.contains(interval)) throw new ArithmeticException();
+    } catch (RuntimeException error) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a GPS recording interval of 1, 5, 10, 15 or 30 minutes.");
+    }
+    LocalTime shiftStart=validShiftTime(fields,"shiftStartsAt","09:00");
+    LocalTime shiftEnd=validShiftTime(fields,"shiftEndsAt","17:00");
+    String timezone=validZone(fields.get("shiftTimezone"));
     String sql = create ? """
         INSERT INTO promoters(employee_code,name,mobile,email,location_id,target_hours,status,latitude,longitude,
-          geofence_radius_meters,shift_starts_at,shift_ends_at,shift_timezone,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          geofence_radius_meters,shift_starts_at,shift_ends_at,shift_timezone,presence_interval_minutes,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """ : """
         UPDATE promoters SET employee_code=?,name=?,mobile=?,email=?,location_id=?,target_hours=?,status=?,latitude=?,
-          longitude=?,geofence_radius_meters=?,shift_starts_at=?,shift_ends_at=?,shift_timezone=? WHERE id=?
+          longitude=?,geofence_radius_meters=?,shift_starts_at=?,shift_ends_at=?,shift_timezone=?,presence_interval_minutes=? WHERE id=?
         """;
     try {
       db.update(sql,code,name,fields.get("mobile"),fields.get("email"),locationId,hours,status,
           validOptionalCoordinate(fields,"latitude",-90,90),validOptionalCoordinate(fields,"longitude",-180,180),
-          validCoordinate(fields,"geofenceRadiusMeters",1,10000),validShiftTime(fields,"shiftStartsAt","09:00"),
-          validShiftTime(fields,"shiftEndsAt","17:00"),validZone(fields.get("shiftTimezone")),id);
+          validCoordinate(fields,"geofenceRadiusMeters",1,10000),shiftStart,shiftEnd,timezone,interval,id);
       if (create) db.update("""
           INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id)
           VALUES(?,?,?,'PROMOTER',?,?)
           """,id(),code,encoder.encode(password),name,id);
-      else db.update("UPDATE app_users SET login=?,display_name=? WHERE promoter_id=?",code,name,id);
+      else {
+        db.update("UPDATE app_users SET login=?,display_name=? WHERE promoter_id=?",code,name,id);
+        var workDate=LocationEvidenceService.workDate(LocalDateTime.now(ZoneId.of(timezone)),shiftStart,shiftEnd);
+        new AttendanceDayRepository(db).updateCadence(id,workDate,interval);
+      }
     } catch (DuplicateKeyException ex) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Employee ID or login already exists.");
     }

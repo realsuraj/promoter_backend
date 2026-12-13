@@ -37,6 +37,33 @@ class AttendanceDayTest {
     for(int i=0;i<count;i++) sample("p",day.atTime(9,0).toInstant(ZoneOffset.UTC).plusSeconds(i*900L).toString(),19.076,5,false,i+1);
   }
 
+  @Test void deviceKioskIsReportedWithoutCreditingVerifiedMinutes() {
+    db.update("UPDATE promoters SET latitude=NULL,longitude=NULL WHERE id='p'");
+    var event = new HashMap<String,Object>(Map.of("eventId","device-fix","deviceId","phone","sequence",1,
+        "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-11T09:05:00Z","source","GPS","locationId","kiosk"));
+    assertEquals("LOCATION_UNCONFIGURED",evidence.record("p",event).get("status"));
+    var target = new HashMap<String,Object>(Map.of("locationId","wrong-kiosk","latitude",19.076,"longitude",72.8777,
+        "accuracyMeters",5,"source","PROMOTER_DEVICE_GPS","capturedAtUtc","2026-12-11T08:50:00Z"));
+    event.put("targetLocation",target);
+    assertEquals("LOCATION_UNCONFIGURED",evidence.record("p",event).get("status"));
+    target.put("locationId","kiosk");
+    target.put("capturedAtUtc","2026-12-11T09:06:00Z");
+    assertFalse(evidence.applyDeviceKiosk("p","device-fix",target));
+    target.put("capturedAtUtc","2026-12-11T08:50:00Z");
+    assertEquals(LocationEvidenceService.DEVICE_KIOSK_REPORTED,evidence.record("p",event).get("status"));
+    event.put("eventId","new-fix");
+    event.put("sequence",2);
+    assertEquals(LocationEvidenceService.DEVICE_KIOSK_REPORTED,evidence.record("p",event).get("status"));
+    var report = at("2026-12-11T18:00:00Z").detail("p",day);
+    assertEquals(LocationEvidenceService.DEVICE_KIOSK_REPORTED,report.get("presenceStatus"));
+    assertEquals(0,report.get("verifiedMinutes"));
+    assertEquals(2,report.get("sampleCount"));
+    db.update("UPDATE promoters SET latitude=19.076,longitude=72.8777 WHERE id='p'");
+    event.put("eventId","admin-fix");
+    event.put("sequence",3);
+    assertEquals("WITHIN_GEOFENCE",evidence.record("p",event).get("status"));
+  }
+
   @Test void oneParentContainsAllIntervalsAndCountsEachSlotOnlyOnce() {
     ticks(32);sample("p","2026-12-11T09:01:00Z",19.076,5,false,100);
     var service=at("2026-12-11T18:00:00Z");
@@ -47,6 +74,61 @@ class AttendanceDayTest {
     var intervals=(List<Map<String,Object>>)details.get("intervals");
     assertEquals(32,intervals.size());assertEquals(2,((List<?>)intervals.get(0).get("samples")).size());
     assertEquals(15,intervals.get(0).get("creditedMinutes"));
+  }
+
+  @Test void configuredCadenceIsPreservedForRecordedDays() {
+    db.update("UPDATE promoters SET presence_interval_minutes=5");
+    sample("p","2026-12-11T09:00:30Z",19.076,5,false,1);
+    db.update("UPDATE promoters SET presence_interval_minutes=30");
+    sample("p","2026-12-11T09:05:15Z",19.076,5,false,2);
+    var result=at("2026-12-11T09:17:00Z").detail("p",day);
+    assertEquals(5,result.get("presenceIntervalMinutes"));
+    assertEquals(96,((List<?>)result.get("intervals")).size());
+    assertEquals(10,result.get("verifiedMinutes"));
+    assertEquals(1,result.get("missingIntervals"));
+    assertEquals("LOCATION_STALE",result.get("presenceStatus"));
+  }
+
+  @Test void adminCadenceChangeRecalculatesCurrentDayAndKeepsHistoricalCadence() {
+    LocalDate today=LocalDate.now(ZoneOffset.UTC);
+    var repository=new AttendanceDayRepository(db);
+    var assignment=Map.<String,Object>of("timezone","UTC","shiftStart","09:00","shiftEnd","17:00",
+        "target_hours",8,"location_id","kiosk","location","Original kiosk","presence_interval_minutes",15);
+    String historical=repository.ensure("p",today.minusDays(1).atTime(9,0).toInstant(ZoneOffset.UTC),assignment);
+    String current=repository.ensure("p",today.atTime(9,0).toInstant(ZoneOffset.UTC),assignment);
+    var request=new org.springframework.mock.web.MockHttpServletRequest();
+    request.setAttribute("principal",new Principal("admin","admin","ADMIN","Admin",null));
+    var controller=new ApiController(db,null,null,evidence,org.mockito.Mockito.mock(AuditEvents.class));
+    controller.editPromoter(request,"p",Map.of("presenceIntervalMinutes",1));
+
+    assertEquals(15,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,historical));
+    assertEquals(1,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,current));
+
+    db.update("DELETE FROM attendance_days WHERE id=?",current);
+    repository.ensure("p",today.atTime(9,0).toInstant(ZoneOffset.UTC),assignment);
+    assertEquals(1,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,current));
+  }
+
+  @Test void deletingAttendanceHidesExistingEvidenceAndKeepsOtherDays() {
+    preparePresence();
+    db.update("INSERT INTO issued_access VALUES('access','p',TIMESTAMP '2026-12-10 00:00:00','{}','[]')");
+    db.update("""
+        INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,
+          checked_in_at,checked_out_at,attendance_day_id)
+        VALUES('report','source','access','p','kiosk','Original kiosk',
+          TIMESTAMP '2026-12-11 09:00:00',TIMESTAMP '2026-12-11 10:00:00','p/2026-12-11')
+        """);
+    sample("p","2026-12-11T09:00:30Z",19.076,5,false,1);
+    sample("p","2026-12-12T09:00:30Z",19.076,5,false,2);
+    var service=at("2026-12-12T18:00:00Z");
+    assertEquals(new AttendanceDayService.DeletedEvidence(1,1),service.deleteEvidence("p",day));
+    assertEquals(new AttendanceDayService.DeletedEvidence(0,0),service.deleteEvidence("p",day));
+    assertTrue(service.days(day,day,"p").isEmpty());
+    assertEquals(1,service.detail("p",day.plusDays(1)).get("sampleCount"));
+    sample("p","2026-12-11T09:30:30Z",19.076,5,false,3);
+    var updated=service.detail("p",day);
+    assertEquals(1,updated.get("sampleCount"));
+    assertEquals(List.of(),updated.get("presenceReports"));
   }
 
   @Test void halfDayUsesTargetAndRejectedFixesNeverAddAttendance() {
@@ -93,6 +175,49 @@ class AttendanceDayTest {
     assertEquals("2026-12-12T00:30:00Z",result.get("shiftEnd"));
   }
 
+  @Test void overtimeUsesGpsSlotsAndCheckoutWithoutIncreasingRegularAttendance() {
+    preparePresence();
+    db.update("""
+        INSERT INTO presence_reports(id,source_presence_id,promoter_id,location_id,location_name,
+          checked_in_at,checked_out_at,attendance_day_id)
+        VALUES('report','punch','p','kiosk','Original kiosk',
+          TIMESTAMP '2026-12-11 16:50:00',TIMESTAMP '2026-12-11 18:11:00','p/2026-12-11')
+        """);
+    sample("p","2026-12-11T16:55:00Z",19.076,5,false,1);
+    sample("p","2026-12-11T17:04:00Z",19.076,5,false,2);
+    sample("p","2026-12-11T17:10:00Z",19.076,5,false,3);
+    sample("p","2026-12-11T17:32:00Z",20,5,false,4);
+    evidence.record("p",Map.of("eventId","unverified-ot","deviceId","phone","sequence",5,
+        "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-11T18:07:00Z",
+        "source","OFFLINE_IMPORT","trustedAccess",false));
+
+    var result=at("2026-12-11T19:00:00Z").detail("p",day);
+    assertEquals(15,result.get("verifiedMinutes"));
+    assertEquals(15,result.get("overtimeMinutes"));
+    assertEquals(4,result.get("unverifiedOvertimeMinutes"));
+    var slots=(List<Map<String,Object>>)result.get("overtimeIntervals");
+    assertEquals(3,slots.size());
+    assertEquals("2026-12-11T17:00:00Z",slots.get(0).get("from"));
+    assertEquals(11,slots.get(0).get("creditedMinutes"));
+    assertEquals(2,((List<?>)slots.get(0).get("samples")).size());
+    assertEquals(0,slots.get(1).get("creditedMinutes"));
+    assertEquals(4,slots.get(2).get("unverifiedMinutes"));
+  }
+
+  @Test void overtimeAfterMidnightStaysOnThePunchedWorkDate() {
+    db.update("UPDATE promoters SET shift_starts_at='22:00',shift_ends_at='06:00'");
+    var result=evidence.record("p",Map.of("eventId","night-ot","deviceId","phone","sequence",1,
+        "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-12T06:04:00Z",
+        "punchedAt","2026-12-11T23:00:00Z","source","GPS"));
+    assertEquals("p/2026-12-11",result.get("attendanceDayId"));
+    var service=at("2026-12-12T06:10:00Z");
+    var attendance=service.detail("p",day);
+    assertEquals(6,attendance.get("overtimeMinutes"));
+    assertEquals(0,attendance.get("verifiedMinutes"));
+    assertEquals(0,attendance.get("unverifiedOvertimeMinutes"));
+    assertTrue(service.days(day.plusDays(1),day.plusDays(1),"p").isEmpty());
+  }
+
   @Test void shortFinalIntervalIsCappedToShiftLength() {
     db.update("UPDATE promoters SET shift_ends_at='10:10'");
     ticks(5);
@@ -112,8 +237,8 @@ class AttendanceDayTest {
   @Test void reportedPresenceIsMergedAndNeverCountedAsVerifiedGps() {
     preparePresence();
     db.update("INSERT INTO issued_access VALUES('access','p',TIMESTAMP '2026-12-10 00:00:00','{}','[]')");
-    db.update("INSERT INTO presence_reports VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:00:00',TIMESTAMP '2026-12-11 10:00:00','p/2026-12-11')");
-    db.update("INSERT INTO presence_reports VALUES('r2','s2','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:30:00',TIMESTAMP '2026-12-11 10:30:00','p/2026-12-11')");
+    db.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:00:00',TIMESTAMP '2026-12-11 10:00:00','p/2026-12-11')");
+    db.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES('r2','s2','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:30:00',TIMESTAMP '2026-12-11 10:30:00','p/2026-12-11')");
     var result=at("2026-12-11T18:00:00Z").detail("p",day);
     assertEquals(90L,result.get("reportedMinutes"));assertEquals(0,result.get("verifiedMinutes"));
     assertEquals("REPORTED_UNVERIFIED",result.get("dailyStatus"));
@@ -135,7 +260,7 @@ class AttendanceDayTest {
   @Test void punchBeforeShiftRemainsVisibleWithoutEarningVerifiedTime() {
     preparePresence();
     db.update("INSERT INTO issued_access VALUES('access','p',TIMESTAMP '2026-12-10 00:00:00','{}','[]')");
-    db.update("INSERT INTO presence_reports VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 08:00:00',TIMESTAMP '2026-12-11 08:30:00','p/2026-12-11')");
+    db.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 08:00:00',TIMESTAMP '2026-12-11 08:30:00','p/2026-12-11')");
     var service=at("2026-12-13T18:00:00Z");
     assertEquals(1,service.days(day,day,null).size());
     var detail=service.detail("p",day);
@@ -156,7 +281,7 @@ class AttendanceDayTest {
   @Test void forgottenCheckoutDoesNotInventPresenceOnFollowingDays() {
     preparePresence();
     db.update("INSERT INTO issued_access VALUES('access','p',TIMESTAMP '2026-12-10 00:00:00','{}','[]')");
-    db.update("INSERT INTO presence_reports VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:00:00',NULL,'p/2026-12-11')");
+    db.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES('r1','s1','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:00:00',NULL,'p/2026-12-11')");
     var service=at("2026-12-13T18:00:00Z");
     assertEquals(480L,service.detail("p",day).get("reportedMinutes"));
     assertEquals(0L,service.today("p").get("reportedMinutes"));

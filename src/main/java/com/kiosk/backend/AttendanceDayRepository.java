@@ -15,16 +15,26 @@ final class AttendanceDayRepository {
     var starts=LocationEvidenceService.time(assignment.get("shiftStart"));
     var ends=LocationEvidenceService.time(assignment.get("shiftEnd"));
     LocalDate day=LocationEvidenceService.workDate(at.atZone(zone).toLocalDateTime(),starts,ends);
+    LocalDate currentDay=LocationEvidenceService.workDate(Instant.now().atZone(zone).toLocalDateTime(),starts,ends);
     String id=promoterId+"/"+day;
     int target=assignment.get("target_minutes") instanceof Number n ? n.intValue()
         : ((Number)assignment.getOrDefault("target_hours",8)).intValue()*60;
     db.update("""
-        INSERT INTO attendance_days(id,promoter_id,work_date,location_id,location_name,timezone,shift_start,shift_end,target_minutes)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING
+        INSERT INTO attendance_days(id,promoter_id,work_date,location_id,location_name,timezone,shift_start,shift_end,target_minutes,presence_interval_minutes)
+        SELECT ?,?,?,?,?,?,?,?,?,CASE WHEN ? THEN p.presence_interval_minutes ELSE ? END
+        FROM promoters p WHERE p.id=? ON CONFLICT DO NOTHING
         """,id,promoterId,java.sql.Date.valueOf(day),assignment.get("location_id"),assignment.get("location"),zone.getId(),
         Timestamp.valueOf(day.atTime(starts).atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()),
-        Timestamp.valueOf((ends.isAfter(starts) ? day : day.plusDays(1)).atTime(ends).atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()),target);
+        Timestamp.valueOf((ends.isAfter(starts) ? day : day.plusDays(1)).atTime(ends).atZone(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime()),
+        target,day.equals(currentDay),LocationEvidenceService.presenceInterval(assignment.get("presence_interval_minutes")),promoterId);
     return id;
+  }
+
+  void updateCadence(String promoterId,LocalDate day,int intervalMinutes) {
+    db.update("""
+        UPDATE attendance_days SET presence_interval_minutes=?
+        WHERE promoter_id=? AND work_date=? AND presence_interval_minutes<>?
+        """,intervalMinutes,promoterId,java.sql.Date.valueOf(day),intervalMinutes);
   }
 
   static Map<String,Object> issued(Map<String,Object> profile) {
@@ -34,6 +44,7 @@ final class AttendanceDayRepository {
     result.put("shiftStart",profile.getOrDefault("shiftStartsAt","09:00"));
     result.put("shiftEnd",profile.getOrDefault("shiftEndsAt","17:00"));
     result.put("target_minutes",profile.getOrDefault("expectedMinutes",480));
+    result.put("presence_interval_minutes",LocationEvidenceService.presenceInterval(profile.get("presenceIntervalMinutes")));
     return result;
   }
 }

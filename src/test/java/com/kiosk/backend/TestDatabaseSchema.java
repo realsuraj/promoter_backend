@@ -16,12 +16,19 @@ final class TestDatabaseSchema {
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql")).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V4__attendance_assignment_snapshots.sql")).execute(source);
     populateAttendanceDays(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V10__online_punch_import.sql")).execute(source);
   }
 
   static void populateAttendanceDays(DataSource source) throws IOException {
     String migration=new ClassPathResource("db/migration/V5__attendance_days.sql").getContentAsString(StandardCharsets.UTF_8)
         .replaceAll("(?s)-- POSTGRESQL_BACKFILL_START.*?-- POSTGRESQL_BACKFILL_END","");
     new ResourceDatabasePopulator(new ByteArrayResource(migration.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String intervalMigration=new ClassPathResource("db/migration/V7__presence_sampling_interval.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replaceFirst("CHECK", "CONSTRAINT promoters_presence_interval_minutes_check CHECK")
+        .replace("  CHECK", "  CONSTRAINT attendance_days_presence_interval_minutes_check CHECK");
+    new ResourceDatabasePopulator(new ByteArrayResource(intervalMigration.getBytes(StandardCharsets.UTF_8)),
+        new ClassPathResource("db/migration/V8__one_minute_presence_sampling.sql"),
+        new ClassPathResource("db/migration/V9__delete_attendance_evidence.sql")).execute(source);
   }
 
   static void populateBeforeSuperAdmin(DataSource source) throws IOException {

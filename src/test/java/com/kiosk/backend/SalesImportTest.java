@@ -224,6 +224,30 @@ class SalesImportTest {
     assertEquals(1,count("attendance_days"));
     assertEquals(day,database.queryForObject("SELECT attendance_day_id FROM location_events",String.class));
     assertEquals(day,database.queryForObject("SELECT attendance_day_id FROM presence_reports",String.class));
+
+    var workDate = java.time.LocalDate.parse("2026-12-11");
+    var attendance = new AttendanceDayService(database);
+    assertEquals(new AttendanceDayService.DeletedEvidence(1,1), attendance.deleteEvidence("promoter",workDate));
+    new LocationEvidenceService(database).record("promoter", Map.of("eventId","fix","deviceId","phone","sequence",1));
+    assertTrue(attendance.days(workDate,workDate,"promoter").isEmpty());
+
+    var changes = new SalesImportService.Changes();
+    var restored = service.importBackup(parsed, changes);
+    assertEquals(1, restored.get("presenceRestored"));
+    assertEquals(1, restored.get("locationSamplesRestored"));
+    assertEquals(0, restored.get("presenceSkipped"));
+    assertEquals(0, restored.get("locationSamplesSkipped"));
+    assertEquals(Set.of(workDate.toString()), changes.workDates());
+    assertEquals(1, attendance.days(workDate,workDate,"promoter").size());
+    assertEquals(1, count("presence_reports"));
+    assertEquals(1, count("location_events"));
+
+    var repeated = service.importBackup(parsed);
+    assertEquals(1, repeated.get("presenceSkipped"));
+    assertEquals(1, repeated.get("locationSamplesSkipped"));
+    assertEquals(0, repeated.get("presenceRestored"));
+    assertEquals(0, repeated.get("locationSamplesRestored"));
+
     String withoutParent=csv.lines().filter(line -> !line.startsWith("\"attendance_day\"")).collect(java.util.stream.Collectors.joining("\n"));
     assertThrows(IllegalArgumentException.class,() -> CsvBackupReader.read(List.of(
         new MockMultipartFile("files","return.csv","text/csv",withoutParent.getBytes(StandardCharsets.UTF_8)))));

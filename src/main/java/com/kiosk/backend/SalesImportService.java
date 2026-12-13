@@ -29,6 +29,7 @@ class SalesImportService {
   static final class Changes {
     private static final int LIMIT = 50;
     private final List<Map<String, String>> records = new ArrayList<>();
+    private final SortedSet<String> workDates = new TreeSet<>();
     private int total;
 
     void add(Map<String, String> record) {
@@ -38,11 +39,14 @@ class SalesImportService {
 
     List<Map<String, String>> records() { return records; }
     int omitted() { return total - records.size(); }
+    void activeDay(String dayId) { workDates.add(dayId.substring(dayId.lastIndexOf('/') + 1)); }
+    SortedSet<String> workDates() { return workDates; }
   }
 
   @Transactional
   public Map<String, Integer> importBackup(Map<String, List<Map<String, String>>> backup, Changes changes) {
     int salesAdded = 0, salesSkipped = 0, presenceAdded = 0, presenceUpdated = 0, presenceSkipped = 0, locationSamplesAdded = 0, locationSamplesSkipped = 0;
+    int presenceRestored = 0, locationSamplesRestored = 0, locationSamplesUpdated = 0;
     Set<String> saleKeys = new HashSet<>();
     Set<String> presenceKeys = new HashSet<>();
     for (var row : backup.get("kiosk_export_sales")) {
@@ -108,41 +112,60 @@ class SalesImportService {
       changes.add(Map.of("type","Sale added","recordId",saleId,"promoterId",grant.promoterId()));
     }
     for (var row : backup.get("kiosk_export_presence")) {
-      Grant grant = grant(row);
+      String accessId = row.get("access_id");
+      Grant grant = accessId == null ? null : grant(row);
+      String promoterId = grant == null ? resolvePromoter(row) : grant.promoterId();
       String sourceId = required(row.get("presence_id"), "presence ID", 120);
-      if (!presenceKeys.add(grant.promoterId() + ":" + sourceId)) throw invalid("Duplicate presence ID in file.");
+      if (!presenceKeys.add(promoterId + ":" + sourceId)) throw invalid("Duplicate presence ID in file.");
       JsonNode presence = json(row.get("presence_json"));
       String locationId = required(presence.path("locationId").asText(), "location", 80);
-      if (!locationId.equals(grant.profile().path("locationId").asText())) throw invalid("Presence location does not match the candidate assignment.");
       LocalDateTime start = timestamp(presence.path("checkedInAtUtc").asText());
       LocalDateTime end = presence.path("checkedOutAtUtc").isNull() || presence.path("checkedOutAtUtc").isMissingNode()
           ? null : timestamp(presence.path("checkedOutAtUtc").asText());
       if (end != null && end.isBefore(start)) throw invalid("Checkout cannot precede check-in.");
-      String attendanceDay=new AttendanceDayRepository(database).ensure(grant.promoterId(),start.toInstant(ZoneOffset.UTC),
-          AttendanceDayRepository.issued(mapper.convertValue(grant.profile(),Map.class)));
-      if(row.get("attendance_day_id")!=null && !attendanceDay.equals(row.get("attendance_day_id")))
-        throw invalid("Presence record does not match its attendance day.");
-      var existing = database.queryForList("SELECT id,access_id,checked_in_at,checked_out_at FROM presence_reports WHERE promoter_id=? AND source_presence_id=? FOR UPDATE", grant.promoterId(), sourceId);
+      if (start.isAfter(LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5)) ||
+          (end != null && end.isAfter(LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5))))
+        throw invalid("Punch time is in the future.");
+      var existing = database.queryForList("""
+          SELECT id,access_id,location_id,checked_in_at,checked_out_at,attendance_day_id,deleted_at
+          FROM presence_reports WHERE promoter_id=? AND source_presence_id=? FOR UPDATE
+          """, promoterId, sourceId);
       if (existing.isEmpty()) {
+        var assignment = grant == null ? currentAssignment(promoterId) : AttendanceDayRepository.issued(mapper.convertValue(grant.profile(),Map.class));
+        if (!locationId.equals(assignment.get("location_id"))) throw invalid("Presence location does not match the candidate assignment.");
+        String attendanceDay = new AttendanceDayRepository(database).ensure(promoterId,start.toInstant(ZoneOffset.UTC),assignment);
+        if (row.get("attendance_day_id") != null && !attendanceDay.equals(row.get("attendance_day_id")))
+          throw invalid("Presence record does not match its attendance day.");
         String reportId = id();
-        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?)", reportId, sourceId, row.get("access_id"), grant.promoterId(), locationId,
-            required(grant.profile().path("locationName").asText(), "location name", 160), start, end,attendanceDay);
+        database.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?)", reportId, sourceId, accessId, promoterId, locationId,
+            required(Objects.toString(assignment.get("location"),""), "location name", 160), start, end,attendanceDay);
+        changes.activeDay(attendanceDay);
         presenceAdded++;
         changes.add(Map.of("type","Check-in added","recordId",reportId,"attendanceDayId",attendanceDay,
             "checkedInAt",start.toInstant(ZoneOffset.UTC).toString()));
       } else {
         var match = existing.get(0);
+        String attendanceDay = match.get("attendance_day_id").toString();
         LocalDateTime previousStart = ((java.sql.Timestamp) match.get("checked_in_at")).toLocalDateTime();
         LocalDateTime previousEnd = match.get("checked_out_at") == null ? null : ((java.sql.Timestamp) match.get("checked_out_at")).toLocalDateTime();
-        if (!row.get("access_id").equals(match.get("access_id")) || !previousStart.equals(start)) throw invalid("Presence record conflicts with existing data.");
+        if (!Objects.equals(accessId,match.get("access_id")) || !locationId.equals(match.get("location_id")) || !previousStart.equals(start))
+          throw invalid("Presence record conflicts with existing data.");
+        if (previousEnd != null && end != null && !previousEnd.equals(end))
+          throw invalid("Checkout conflicts with an existing presence record.");
+        changes.activeDay(attendanceDay);
+        boolean restoring = match.get("deleted_at") != null;
+        if (restoring) {
+          database.update("UPDATE presence_reports SET deleted_at=NULL WHERE id=?", match.get("id"));
+          presenceRestored++;
+          changes.add(Map.of("type","Check-in restored","recordId",match.get("id").toString(),"attendanceDayId",attendanceDay,
+              "checkedInAt",start.toInstant(ZoneOffset.UTC).toString()));
+        }
         if (previousEnd == null && end != null) {
           database.update("UPDATE presence_reports SET checked_out_at=? WHERE id=?", end, match.get("id"));
           presenceUpdated++;
           changes.add(Map.of("type","Checkout added","recordId",match.get("id").toString(),"attendanceDayId",attendanceDay,
               "checkedOutAt",end.toInstant(ZoneOffset.UTC).toString()));
-        } else if (previousEnd != null && end != null && !previousEnd.equals(end)) {
-          throw invalid("Checkout conflicts with an existing presence record.");
-        } else {
+        } else if (!restoring) {
           presenceSkipped++;
         }
       }
@@ -157,20 +180,35 @@ class SalesImportService {
         assignment=mapper.convertValue(issued.profile(),Map.class);
       }
       else {
-        promoterId = required(row.get("owner_id"), "promoter ID", 36);
-        if (database.queryForList("SELECT id FROM promoters WHERE id=?", promoterId).isEmpty()) {
-          var users=database.queryForList("SELECT promoter_id FROM app_users WHERE id=? AND role='PROMOTER'",promoterId);
-          if(users.isEmpty()) throw invalid("A GPS sample without an admin access file must match an existing promoter.");
-          promoterId=users.get(0).get("promoter_id").toString();
-        }
+        promoterId = resolvePromoter(row);
       }
       String eventId = required(row.get("event_id"), "location event ID", 36);
-      if (!database.queryForList("SELECT event_id FROM location_events WHERE event_id=?", eventId).isEmpty()) {
-        locationSamplesSkipped++;
+      JsonNode metadata = row.get("presence_json") == null ? mapper.createObjectNode() : json(row.get("presence_json"));
+      JsonNode target = metadata.path("targetLocation");
+      Map<?,?> deviceTarget = target.isObject() ? mapper.convertValue(target,Map.class) : null;
+      var existing = database.queryForList("SELECT promoter_id,attendance_day_id,deleted_at FROM location_events WHERE event_id=?",eventId);
+      if (!existing.isEmpty()) {
+        var fix = existing.get(0);
+        if (!promoterId.equals(fix.get("promoter_id"))) throw invalid("GPS event belongs to another promoter.");
+        String attendanceDay = fix.get("attendance_day_id").toString();
+        boolean restored = fix.get("deleted_at") != null && database.update("UPDATE location_events SET deleted_at=NULL WHERE event_id=? AND deleted_at IS NOT NULL",eventId) == 1;
+        if (restored) {
+          locationSamplesRestored++;
+          changes.add(Map.of("type","GPS fix restored","recordId",eventId,"attendanceDayId",attendanceDay,"promoterId",promoterId));
+        }
+        if (locationEvidence.applyDeviceKiosk(promoterId,eventId,deviceTarget)) {
+          locationSamplesUpdated++;
+          changes.add(Map.of("type","Device kiosk matched to GPS fix","recordId",eventId,"promoterId",promoterId));
+        } else if (!restored) {
+          locationSamplesSkipped++;
+        }
+        changes.activeDay(attendanceDay);
         continue;
       }
       Map<String, Object> event = new HashMap<>();
       event.put("eventId", eventId);
+      if (deviceTarget != null) event.put("targetLocation",deviceTarget);
+      if (metadata.hasNonNull("punchedAt")) event.put("punchedAt",metadata.get("punchedAt").asText());
       if(row.get("attendance_day_id")!=null) event.put("attendanceDayId",row.get("attendance_day_id"));
       if(row.get("location_id")!=null) event.put("locationId",row.get("location_id"));
       event.put("capturedAt", required(row.get("captured_at_utc"), "location timestamp", 64));
@@ -187,11 +225,32 @@ class SalesImportService {
       if ("DUPLICATE_SEQUENCE".equals(result.get("status"))) locationSamplesSkipped++;
       else {
         locationSamplesAdded++;
+        if (result.get("attendanceDayId") instanceof String day) changes.activeDay(day);
         changes.add(Map.of("type","GPS fix added","recordId",eventId,"promoterId",promoterId,
             "capturedAt",event.get("capturedAt").toString()));
       }
     }
-    return Map.of("salesAdded", salesAdded, "salesSkipped", salesSkipped, "presenceAdded", presenceAdded, "presenceUpdated", presenceUpdated, "presenceSkipped", presenceSkipped, "locationSamplesAdded", locationSamplesAdded, "locationSamplesSkipped", locationSamplesSkipped);
+    return Map.ofEntries(Map.entry("salesAdded",salesAdded), Map.entry("salesSkipped",salesSkipped),
+        Map.entry("presenceAdded",presenceAdded), Map.entry("presenceUpdated",presenceUpdated), Map.entry("presenceSkipped",presenceSkipped),
+        Map.entry("locationSamplesAdded",locationSamplesAdded), Map.entry("locationSamplesSkipped",locationSamplesSkipped),
+        Map.entry("presenceRestored",presenceRestored), Map.entry("locationSamplesRestored",locationSamplesRestored),
+        Map.entry("locationSamplesUpdated",locationSamplesUpdated));
+  }
+
+  private String resolvePromoter(Map<String,String> row) {
+    String ownerId = required(row.get("owner_id"), "promoter ID", 36);
+    if (!database.queryForList("SELECT id FROM promoters WHERE id=?",ownerId).isEmpty()) return ownerId;
+    var users = database.queryForList("SELECT promoter_id FROM app_users WHERE id=? AND role='PROMOTER'",String.class,ownerId);
+    if (users.isEmpty()) throw invalid("Attendance must match an existing promoter.");
+    return users.get(0);
+  }
+
+  private Map<String,Object> currentAssignment(String promoterId) {
+    return database.queryForMap("""
+        SELECT location_id,location,target_hours,shift_timezone AS "timezone",presence_interval_minutes,
+          CAST(shift_starts_at AS TEXT) AS "shiftStart",CAST(shift_ends_at AS TEXT) AS "shiftEnd"
+        FROM promoter_details WHERE id=?
+        """,promoterId);
   }
 
   private Grant grant(Map<String, String> row) {

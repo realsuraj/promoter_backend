@@ -50,6 +50,20 @@ class AdminManagementTest {
     return mapper.writeValueAsString(Map.of("login",login,"name","New Admin","password",password,"role","SUPER_ADMIN"));
   }
 
+  @Test void adminSetsPresenceIntervalAndPromoterReceivesIt() throws Exception {
+    db.update("INSERT INTO locations(id,name) VALUES('kiosk','Test kiosk')");
+    db.update("UPDATE promoters SET location_id='kiosk' WHERE id='promoter'");
+    String admin=bearer("suraj");
+    mvc.perform(patch("/api/v1/admin/promoters/promoter").header("Authorization",admin)
+        .contentType(MediaType.APPLICATION_JSON).content("{\"presenceIntervalMinutes\":1}"))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.presenceIntervalMinutes").value(1));
+    mvc.perform(get("/api/v1/promoter/profile").header("Authorization",bearer("EMP")))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.presenceIntervalMinutes").value(1));
+    mvc.perform(patch("/api/v1/admin/promoters/promoter").header("Authorization",admin)
+        .contentType(MediaType.APPLICATION_JSON).content("{\"presenceIntervalMinutes\":7}"))
+        .andExpect(status().isBadRequest());
+  }
+
   @Test void migrationPromotesSurajWithoutChangingCredentialsAndEnforcesOneOwner() {
     assertEquals(originalPasswordHash,db.queryForObject("SELECT password_hash FROM app_users WHERE id='owner'",String.class));
     assertEquals("SUPER_ADMIN",db.queryForObject("SELECT role FROM authenticated_users WHERE id='owner'",String.class));

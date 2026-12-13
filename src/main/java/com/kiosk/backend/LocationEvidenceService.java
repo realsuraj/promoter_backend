@@ -12,9 +12,10 @@ import java.util.*;
 
 @Service
 class LocationEvidenceService {
-  static final int SAMPLE_MINUTES = 15;
+  static final int DEFAULT_PRESENCE_INTERVAL = 15;
+  static final Set<Integer> PRESENCE_INTERVALS = Set.of(1,5,10,15,30);
+  static final String DEVICE_KIOSK_REPORTED = "DEVICE_KIOSK_REPORTED";
   private static final Duration MAX_FUTURE_SKEW = Duration.ofMinutes(5);
-  private static final Duration STALE_AFTER = Duration.ofMinutes(20);
   private final JdbcTemplate database;
 
   LocationEvidenceService(JdbcTemplate database) { this.database = database; }
@@ -29,7 +30,8 @@ class LocationEvidenceService {
     var existing = database.queryForList("SELECT promoter_id,status FROM location_events WHERE event_id=?", eventId);
     if (!existing.isEmpty()) {
       if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw invalid("Event ID belongs to another promoter.");
-      return Map.of("eventId",eventId,"status",existing.get(0).get("status"));
+      boolean enriched = applyDeviceKiosk(promoterId,eventId,event.get("targetLocation"));
+      return Map.of("eventId",eventId,"status",enriched ? DEVICE_KIOSK_REPORTED : existing.get(0).get("status"));
     }
     var reused = database.queryForList("SELECT event_id,status FROM location_events WHERE promoter_id=? AND device_id=? AND sequence_number=?", promoterId, deviceId, sequence);
     if (!reused.isEmpty()) return Map.of("eventId", eventId, "status", "DUPLICATE_SEQUENCE");
@@ -46,34 +48,39 @@ class LocationEvidenceService {
     Instant capturedInstant = capturedAt.toInstant(ZoneOffset.UTC);
     if (capturedInstant.isAfter(Instant.now().plus(MAX_FUTURE_SKEW))) throw invalid("Location sample time is in the future.");
 
-    Map<String, Object> promoter = one("SELECT location_id,location,target_hours,latitude,longitude,geofence_radius_meters AS \"radius\",CAST(shift_starts_at AS TEXT) AS \"shiftStart\",CAST(shift_ends_at AS TEXT) AS \"shiftEnd\",shift_timezone AS \"timezone\" FROM promoter_details WHERE id=?", promoterId);
+    Map<String, Object> promoter = one("""
+        SELECT location_id,location,target_hours,latitude,longitude,geofence_radius_meters AS "radius",
+               CAST(shift_starts_at AS TEXT) AS "shiftStart",CAST(shift_ends_at AS TEXT) AS "shiftEnd",
+               shift_timezone AS "timezone",presence_interval_minutes FROM promoter_details WHERE id=?
+        """, promoterId);
     if(issued!=null) {
-      var snapshot=new HashMap<String,Object>();
-      snapshot.put("location_id",issued.get("locationId"));snapshot.put("location",issued.get("locationName"));
+      var snapshot=AttendanceDayRepository.issued(issued);
       snapshot.put("latitude",issued.get("latitude"));snapshot.put("longitude",issued.get("longitude"));
       snapshot.put("radius",issued.getOrDefault("geofenceRadiusMeters",10));
-      snapshot.put("shiftStart",issued.getOrDefault("shiftStartsAt","09:00"));
-      snapshot.put("shiftEnd",issued.getOrDefault("shiftEndsAt","17:00"));
-      snapshot.put("timezone",issued.getOrDefault("shiftTimezone","Asia/Kolkata"));
-      snapshot.put("target_minutes",issued.getOrDefault("expectedMinutes",480));
       promoter=snapshot;
     }
     String status;
     Double distance = null;
     if (mocked) status = "MOCK_LOCATION";
     else if (event.get("locationId")!=null && !Objects.equals(event.get("locationId"),promoter.get("location_id"))) status="LOCATION_ASSIGNMENT_CHANGED";
-    else if (!(promoter.get("latitude") instanceof Number kioskLat) || !(promoter.get("longitude") instanceof Number kioskLon)) status = "LOCATION_UNCONFIGURED";
+    else if (!(promoter.get("latitude") instanceof Number kioskLat) || !(promoter.get("longitude") instanceof Number kioskLon)) {
+      distance = deviceKioskDistance(event.get("targetLocation"),promoter.get("location_id"),capturedAt,latitude,longitude);
+      status = distance == null ? "LOCATION_UNCONFIGURED" : DEVICE_KIOSK_REPORTED;
+    }
     else {
       distance = distanceMeters(kioskLat.doubleValue(), kioskLon.doubleValue(), latitude, longitude);
-      ZoneId zone = zone(promoter.get("timezone"));
-      LocalDateTime localCapture = capturedInstant.atZone(zone).toLocalDateTime();
-      if (!withinShift(localCapture, time(promoter.get("shiftStart")), time(promoter.get("shiftEnd")))) status = "OUTSIDE_SHIFT";
-      else if (accuracy > ((Number) promoter.get("radius")).doubleValue()) status = "LOW_ACCURACY";
+      if (accuracy > ((Number) promoter.get("radius")).doubleValue()) status = "LOW_ACCURACY";
       else if (distance > ((Number) promoter.get("radius")).doubleValue()) status = "OUTSIDE_GEOFENCE";
       else status = "WITHIN_GEOFENCE";
     }
     if (Boolean.FALSE.equals(event.get("trustedAccess")) && "WITHIN_GEOFENCE".equals(status)) status = "IMPORTED_UNVERIFIED";
-    String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,capturedInstant,promoter);
+    Instant workDayAt = capturedInstant;
+    if (event.get("punchedAt") != null) {
+      workDayAt = timestamp(event.get("punchedAt")).toInstant(ZoneOffset.UTC);
+      if (workDayAt.isAfter(capturedInstant) || !capturedInstant.isBefore(workDayAt.plus(Duration.ofHours(24))))
+        throw invalid("GPS sample is outside its punch session.");
+    }
+    String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,workDayAt,promoter);
     if(issued!=null && event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
       throw invalid("GPS event does not match its attendance day.");
     try {
@@ -84,6 +91,36 @@ class LocationEvidenceService {
       return Map.of("eventId", eventId, "status", "DUPLICATE_SEQUENCE");
     }
     return Map.of("eventId",eventId,"status",status,"attendanceDayId",attendanceDay);
+  }
+
+  boolean applyDeviceKiosk(String promoterId,String eventId,Object target) {
+    if (!(target instanceof Map<?,?>)) return false;
+    var matches = database.query("""
+        SELECT location_id,captured_at,latitude,longitude FROM location_events
+        WHERE event_id=? AND promoter_id=? AND status='LOCATION_UNCONFIGURED' AND deleted_at IS NULL
+        """, (row,index) -> deviceKioskDistance(target,row.getString("location_id"),
+        row.getTimestamp("captured_at").toLocalDateTime(),row.getDouble("latitude"),row.getDouble("longitude")),
+        eventId,promoterId);
+    if (matches.isEmpty() || matches.get(0) == null) return false;
+    return database.update("""
+        UPDATE location_events SET status=?,distance_meters=?
+        WHERE event_id=? AND promoter_id=? AND status='LOCATION_UNCONFIGURED' AND deleted_at IS NULL
+        """,DEVICE_KIOSK_REPORTED,matches.get(0),eventId,promoterId)==1;
+  }
+
+  private static Double deviceKioskDistance(Object raw,Object location,LocalDateTime capturedAt,double latitude,double longitude) {
+    if (!(raw instanceof Map<?,?> target) || location == null || !location.equals(target.get("locationId")) ||
+        !"PROMOTER_DEVICE_GPS".equals(target.get("source")) ||
+        !(target.get("latitude") instanceof Number lat) || !(target.get("longitude") instanceof Number lon) ||
+        !(target.get("accuracyMeters") instanceof Number accuracy)) return null;
+    double y = lat.doubleValue(), x = lon.doubleValue(), metres = accuracy.doubleValue();
+    if (!(Math.abs(y) <= 90 && Math.abs(x) <= 180 && metres > 0 && metres <= 100)) return null;
+    try {
+      if (timestamp(target.get("capturedAtUtc")).isAfter(capturedAt)) return null;
+    } catch (ResponseStatusException error) {
+      return null;
+    }
+    return distanceMeters(y,x,latitude,longitude);
   }
 
   Map<String,Object> today(String promoterId) {
@@ -97,6 +134,11 @@ class LocationEvidenceService {
   static ZoneId zone(Object raw) {
     try { return ZoneId.of(Objects.toString(raw, "Asia/Kolkata")); }
     catch (DateTimeException invalid) { return ZoneId.of("Asia/Kolkata"); }
+  }
+
+  static int presenceInterval(Object raw) {
+    return raw instanceof Number minutes && PRESENCE_INTERVALS.contains(minutes.intValue())
+        ? minutes.intValue() : DEFAULT_PRESENCE_INTERVAL;
   }
 
   static LocalTime time(Object raw) {
