@@ -1,0 +1,182 @@
+package com.kiosk.backend;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.math.BigDecimal;
+import java.util.Map;
+import java.util.Objects;
+
+import static com.kiosk.backend.AuditEvents.Action.UPDATE;
+import static com.kiosk.backend.AuditEvents.Resource.INVENTORY;
+
+@RestController
+@RequestMapping("/api/v1/admin/back-office-inventory")
+class BackOfficeInventoryController {
+  private final JdbcTemplate db;
+  private final AuditEvents audit;
+
+  BackOfficeInventoryController(JdbcTemplate db, AuditEvents audit) {
+    this.db = db;
+    this.audit = audit;
+  }
+
+  record BoxSize(BigDecimal unitsPerBox) {}
+  record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes) {}
+  record Transfer(String requestId, String locationId, String productId, BigDecimal boxes) {}
+
+  @GetMapping
+  @Transactional(readOnly = true)
+  Map<String, Object> inventory(HttpServletRequest request) {
+    requireAdmin(request);
+    return Map.of(
+        "stocks", db.queryForList("""
+            SELECT location_id AS "locationId",product_id AS "productId",boxes FROM back_office_location_stock
+            """),
+        "unassignedBoxes", db.queryForObject("SELECT COALESCE(SUM(boxes),0) FROM back_office_stock", Long.class));
+  }
+
+  @PutMapping("/products/{productId}/box-size")
+  @Transactional
+  void setBoxSize(HttpServletRequest request, @PathVariable String productId, @RequestBody BoxSize body) {
+    Principal actor = requireAdmin(request);
+    int size = quantity(body.unitsPerBox(), 1, "Units per box");
+    var product = lockProduct(productId);
+    Integer fixedSize = (Integer) product.get("units_per_box");
+    if (fixedSize != null) {
+      if (fixedSize == size) return;
+      throw conflict("The units per box for this product are already fixed.");
+    }
+    db.update("UPDATE products SET units_per_box=? WHERE id=?", size, productId);
+    audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
+        Map.of(), Map.of("unitsPerBox", size), Map.of());
+  }
+
+  @PutMapping("/locations/{locationId}/products/{productId}/stock")
+  @Transactional
+  void setStock(HttpServletRequest request, @PathVariable String locationId, @PathVariable String productId,
+      @RequestBody BoxStock body) {
+    Principal actor = requireAdmin(request);
+    int boxes = quantity(body.boxes(), 0, "Box stock");
+    int expected = quantity(body.expectedBoxes(), 0, "Previous box stock");
+    var product = lockProduct(productId);
+    boxSize(product);
+    String location = lockLocation(locationId);
+    int before = boxStock(locationId, productId);
+    if (before != expected && before != boxes) throw conflict("Box stock changed. Refresh inventory and try again.");
+    if (boxes == before) return;
+    writeBoxStock(locationId, productId, before, boxes);
+    audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
+        Map.of("boxes", before), Map.of("boxes", boxes), Map.of("location", location));
+  }
+
+  @PostMapping("/transfers")
+  @Transactional
+  Map<String, Integer> transfer(HttpServletRequest request, @RequestBody Transfer body) {
+    Principal actor = requireAdmin(request);
+    if (body.requestId() == null || !body.requestId().matches("[0-9a-f]{32}")) throw badRequest("Invalid transfer request ID.");
+    int boxes = quantity(body.boxes(), 1, "Boxes to send");
+    // All changes for the same product take this lock first, including admin kiosk adjustments.
+    var product = lockProduct(body.productId());
+    var attempts = db.queryForList("SELECT * FROM back_office_transfers WHERE request_id=?", body.requestId());
+    if (!attempts.isEmpty()) {
+      var saved = attempts.get(0);
+      if (!Objects.equals(saved.get("location_id"), body.locationId()) ||
+          !Objects.equals(saved.get("product_id"), body.productId()) || !saved.get("boxes").equals(boxes)) {
+        throw conflict("This transfer request ID has already been used.");
+      }
+      return Map.of("unitsMoved", (Integer) saved.get("units"));
+    }
+
+    if (!"Active".equals(product.get("status"))) throw conflict("Activate the product before transferring stock.");
+    long total = (long) boxes * boxSize(product);
+    if (total > Integer.MAX_VALUE) throw badRequest("Send fewer boxes. The transfer exceeds the kiosk stock limit.");
+    int units = (int) total;
+    String location = lockLocation(body.locationId());
+    int before = boxStock(body.locationId(), body.productId());
+    if (boxes > before) throw conflict("There are not enough back-office boxes at this location.");
+
+    db.update("""
+        INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING
+        """, body.productId(), body.locationId());
+    int kioskBefore = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
+        Integer.class, body.productId(), body.locationId());
+    if (kioskBefore > Integer.MAX_VALUE - units) throw conflict("The transfer would exceed the kiosk stock limit.");
+    int remaining = before - boxes;
+    writeBoxStock(body.locationId(), body.productId(), before, remaining);
+    db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
+        kioskBefore + units, body.productId(), body.locationId());
+    int recorded = db.update("""
+        INSERT INTO back_office_transfers(request_id,location_id,product_id,boxes,units)
+        VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING
+        """, body.requestId(), body.locationId(), body.productId(), boxes, units);
+    if (recorded != 1) throw conflict("This transfer request ID has already been used.");
+    audit.change(actor, UPDATE, INVENTORY, body.productId(), (String) product.get("name"),
+        Map.of("boxes", before, "kioskStock", kioskBefore), Map.of("boxes", remaining, "kioskStock", kioskBefore + units),
+        Map.of("location", location,
+            "unitsPerBox", product.get("units_per_box"), "boxesSent", boxes, "unitsSent", units));
+    return Map.of("unitsMoved", units);
+  }
+
+  private Map<String, Object> lockProduct(String id) {
+    return row("SELECT name,status,units_per_box FROM products WHERE id=? FOR UPDATE", id, "Product");
+  }
+
+  private int boxStock(String locationId, String productId) {
+    return db.queryForList("SELECT boxes FROM back_office_location_stock WHERE location_id=? AND product_id=?",
+        Integer.class, locationId, productId).stream().findFirst().orElse(0);
+  }
+
+  private void writeBoxStock(String locationId, String productId, int before, int boxes) {
+    if (boxes == 0) {
+      db.update("DELETE FROM back_office_location_stock WHERE location_id=? AND product_id=?", locationId, productId);
+    } else if (before == 0) {
+      db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes) VALUES(?,?,?)", locationId, productId, boxes);
+    } else {
+      db.update("UPDATE back_office_location_stock SET boxes=? WHERE location_id=? AND product_id=?", boxes, locationId, productId);
+    }
+  }
+
+  private String lockLocation(String id) {
+    return (String) row("SELECT name FROM locations WHERE id=? FOR KEY SHARE", id, "Location").get("name");
+  }
+
+  private Map<String, Object> row(String sql, String id, String label) {
+    return db.queryForList(sql, id).stream().findFirst()
+        .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, label + " not found."));
+  }
+
+  private static int boxSize(Map<String, Object> product) {
+    if (product.get("units_per_box") instanceof Integer size) return size;
+    throw conflict("Set the fixed units per box for this product first.");
+  }
+
+  private static int quantity(BigDecimal input, int minimum, String label) {
+    try {
+      if (input != null) {
+        int value = input.intValueExact();
+        if (value >= minimum) return value;
+      }
+    } catch (ArithmeticException ignored) {
+      // Fractions and values outside the supported integer range are invalid.
+    }
+    throw badRequest(label + " must be a whole number from " + minimum + " to 2,147,483,647.");
+  }
+
+  private static Principal requireAdmin(HttpServletRequest request) {
+    if (request.getAttribute("principal") instanceof Principal user && AccessRoles.isAdmin(user.role())) return user;
+    throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
+  }
+
+  private static ResponseStatusException badRequest(String message) {
+    return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
+  }
+
+  private static ResponseStatusException conflict(String message) {
+    return new ResponseStatusException(HttpStatus.CONFLICT, message);
+  }
+}

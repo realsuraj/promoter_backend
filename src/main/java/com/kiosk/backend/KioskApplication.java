@@ -37,7 +37,7 @@ public class KioskApplication {
   public static void main(String[] args) { SpringApplication.run(KioskApplication.class, args); }
 
   @Bean BCryptPasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
-  @Bean WebMvcConfigurer cors() { return new WebMvcConfigurer() { public void addCorsMappings(CorsRegistry r) { r.addMapping("/api/**").allowedOriginPatterns("*").allowedMethods("GET","POST","PATCH","DELETE","OPTIONS").allowedHeaders("*"); } }; }
+  @Bean WebMvcConfigurer cors() { return new WebMvcConfigurer() { public void addCorsMappings(CorsRegistry r) { r.addMapping("/api/**").allowedOriginPatterns("*").allowedMethods("GET","POST","PUT","PATCH","DELETE","OPTIONS").allowedHeaders("*"); } }; }
   @Bean CommandLineRunner initializeAdmin(JdbcTemplate db, BCryptPasswordEncoder encoder,
       @Value("${kiosk.admin-username:}") String adminLogin,
       @Value("${kiosk.admin-password:}") String adminPassword) { return args -> {
@@ -243,6 +243,7 @@ class ApiController {
     String query = """
         SELECT p.id,p.sku,p.name,p.image_url AS "imageUrl",c.name AS category,p.category_id AS "categoryId",
                p.product_role AS "role",p.total_quantity AS "totalQuantity",p.minimum_stock AS "minimumStock",
+               p.units_per_box AS "unitsPerBox",
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
         """;
@@ -435,10 +436,16 @@ class ApiController {
       if (location.isBlank() || !seen.add(location) || kiosk.isEmpty())
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose distinct locations from the master list.");
       int quantity = stockValue(row.get("stock"));
+      if (row.containsKey("expectedStock")) {
+        db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING",id,location);
+      }
       var balance = db.queryForList("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
           Integer.class,id,location);
+      int previous = balance.isEmpty() ? 0 : balance.get(0);
+      if (row.containsKey("expectedStock") && previous != stockValue(row.get("expectedStock")) && previous != quantity)
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"Kiosk stock changed. Refresh inventory and try again.");
       String label = "Stock at " + kiosk.get(0).get("name");
-      before.put(label,balance.isEmpty() ? 0 : balance.get(0));
+      before.put(label,previous);
       after.put(label,quantity);
       db.update("""
           INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?)
@@ -470,6 +477,9 @@ class ApiController {
     productPricing.assertCanDelete(id);
     if (!all("SELECT id FROM sale_items WHERE product_id=?",id).isEmpty())
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Product has sales history; set it inactive instead");
+    if (!all("SELECT 1 FROM back_office_location_stock WHERE product_id=? UNION ALL " +
+        "SELECT 1 FROM back_office_stock WHERE product_id=? AND boxes>0 LIMIT 1",id,id).isEmpty())
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"The product still has back-office boxes. Reconcile its stock before deleting it.");
     var stock = all("SELECT location_id AS \"locationId\", stock FROM product_location_stock WHERE product_id=? AND stock>0 ORDER BY location_id FOR UPDATE",id);
     db.update("DELETE FROM products WHERE id=?",id);
     audit.change(actor,DELETE,PRODUCT,id,product.get("name").toString(),productFields(product),Map.of(),
@@ -516,6 +526,9 @@ class ApiController {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This location has sales history and cannot be deleted.");
     if (!all("SELECT 1 FROM product_location_stock WHERE location_id=? AND stock>0 LIMIT 1",id).isEmpty()) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has stock. Reconcile its quantities before deleting it.");
+    }
+    if (!all("SELECT 1 FROM back_office_location_stock WHERE location_id=? LIMIT 1",id).isEmpty()) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has back-office boxes. Reconcile its quantities before deleting it.");
     }
     var promoters = all("SELECT id,name FROM promoters WHERE location_id=? ORDER BY id",id);
     db.update("DELETE FROM product_location_stock WHERE location_id=?",id);

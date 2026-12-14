@@ -40,5 +40,12 @@ final class TestDatabaseSchema {
             "ALTER TABLE $1 ADD COLUMN normalized_key VARCHAR(160) GENERATED ALWAYS AS (LOWER($2));\nCREATE UNIQUE INDEX $1_$2_idx");
     new ResourceDatabasePopulator(new ByteArrayResource(schema.getBytes(StandardCharsets.UTF_8))).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V2__remove_unassigned_stock.sql")).execute(source);
+    String backOfficeMigration = new ClassPathResource("db/migration/V13__back_office_inventory.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(lower(name));", """
+            ALTER TABLE back_offices ADD COLUMN normalized_name VARCHAR(160) GENERATED ALWAYS AS (LOWER(name));
+            CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(normalized_name);
+            """);
+    new ResourceDatabasePopulator(new ByteArrayResource(backOfficeMigration.getBytes(StandardCharsets.UTF_8)),
+        new ClassPathResource("db/migration/V14__back_office_stock_by_location.sql")).execute(source);
   }
 }
