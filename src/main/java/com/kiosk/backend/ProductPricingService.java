@@ -1,5 +1,6 @@
 package com.kiosk.backend;
 
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -11,6 +12,11 @@ import java.util.*;
 
 /** Parent products own a price and unit count; child products can belong to many parents. */
 final class ProductPricingService {
+  private static final String AVAILABLE_AT_LOCATION = """
+      (p.available_at_all_locations OR EXISTS (
+        SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=?
+      ))
+      """;
   private final JdbcTemplate database;
   ProductPricingService(JdbcTemplate database) { this.database = database; }
 
@@ -18,17 +24,24 @@ final class ProductPricingService {
     var products = database.queryForList("""
         SELECT p.id,p.name,p.sku,p.image_url AS "imageUrl",p.price AS "sellingPrice",
           p.product_role AS role,p.total_quantity AS "totalQuantity",p.price,p.status,
-          COALESCE(s.stock,0) AS "availableQuantity"
+          COALESCE(s.stock,0) AS "availableQuantity",
+          EXISTS (SELECT 1 FROM product_parents link JOIN products child ON child.id=link.child_id
+            WHERE link.parent_id=p.id AND child.status='Active' AND child.product_type='SALE') AS "requiresChildren"
         FROM products p LEFT JOIN product_location_stock s ON s.product_id=p.id AND s.location_id=?
-        WHERE p.status='Active' AND p.product_type='SALE' ORDER BY LOWER(p.name),p.id
-        """, location);
+        WHERE p.status='Active' AND p.product_type='SALE' AND
+        """ + AVAILABLE_AT_LOCATION + " ORDER BY LOWER(p.name),p.id", location, location);
     attachOptions(products);
+    var parentsWithLocalChildren = new HashSet<>();
+    for (var product : products) parentsWithLocalChildren.addAll((List<?>)product.get("parentIds"));
+    // A pack with configured children cannot become a standalone item at a location without those children.
+    products.removeIf(product -> Boolean.TRUE.equals(product.remove("requiresChildren")) &&
+        !parentsWithLocalChildren.contains(product.get("id")));
     Set<String> included = new HashSet<>();
     if (selected == null) products.forEach(product -> included.add(product.get("id").toString()));
     else {
       for (String id : selected) {
         var product = products.stream().filter(item -> id.equals(item.get("id"))).findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("One of the selected products is no longer active."));
+            .orElseThrow(() -> new IllegalArgumentException("One of the selected products is unavailable at this location."));
         included.add(id);
       }
       // A child belongs to one or more parent packs. Include those packs so the
@@ -45,6 +58,13 @@ final class ProductPricingService {
       result.remove("parents");
       return (Map<String,Object>)result;
     }).toList();
+  }
+
+  static void requireAvailableAt(JdbcTemplate database, String productId, String locationId) {
+    if (!Boolean.TRUE.equals(database.queryForObject("SELECT " + AVAILABLE_AT_LOCATION + " FROM products p WHERE p.id=?",
+        Boolean.class, locationId, productId))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This product is not assigned to the selected location.");
+    }
   }
 
   void attachOptions(List<Map<String,Object>> products) {
@@ -88,6 +108,8 @@ final class ProductPricingService {
     if (name.isBlank() || name.length()>160 || sku.length()>80) throw invalid("Enter a product name of up to 160 characters.");
     if (!Set.of("Active","Inactive").contains(status) || !Set.of("SALE","PACKAGING").contains(type))
       throw invalid("Invalid product status or type.");
+    Integer unitsPerBox = create ? optionalBoxSize(changes.get("unitsPerBox")) : null;
+    Set<String> locationIds = create ? selectedLocations(changes.get("locationIds")) : Set.of();
     String image = Objects.toString(product.get("imageUrl"),"").trim();
     if (!image.isBlank()) {
       try {
@@ -145,16 +167,50 @@ final class ProductPricingService {
 
     try {
       if (create) database.update("""
-          INSERT INTO products(id,sku,name,image_url,category_id,price,total_quantity,product_role,status,product_type)
-          VALUES(?,?,?,?,?,?,?,?,?,?)
-          """,productId,sku,name,image,categoryId,price,quantity,role,status,type);
+          INSERT INTO products(id,sku,name,image_url,category_id,price,total_quantity,product_role,status,product_type,
+            units_per_box,available_at_all_locations)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+          """,productId,sku,name,image,categoryId,price,quantity,role,status,type,unitsPerBox,locationIds.isEmpty());
       else database.update("""
           UPDATE products SET sku=?,name=?,image_url=?,category_id=?,price=?,total_quantity=?,product_role=?,status=?,product_type=? WHERE id=?
           """,sku,name,image,categoryId,price,quantity,role,status,type,productId);
     } catch (DuplicateKeyException error) { throw new ResponseStatusException(HttpStatus.CONFLICT,"SKU already exists."); }
+    for (String locationId : locationIds) {
+      try {
+        database.update("INSERT INTO product_available_locations(product_id,location_id) VALUES(?,?)", productId, locationId);
+      } catch (DataIntegrityViolationException error) {
+        throw invalid("Choose product locations from the current Locations list.");
+      }
+    }
     database.update("DELETE FROM product_parents WHERE child_id=?",productId);
     for (String parentId : parentIds)
       database.update("INSERT INTO product_parents(child_id,parent_id) VALUES(?,?)", productId, parentId);
+  }
+
+  private Set<String> selectedLocations(Object raw) {
+    if (raw == null) return Set.of();
+    if (!(raw instanceof List<?> requested) || requested.isEmpty()) throw invalid("Choose at least one location.");
+    var distinct = new LinkedHashSet<String>();
+    for (var value : requested) {
+      if (!(value instanceof String id) || id.isBlank() || id.length()>80 || !distinct.add(id) ||
+          database.queryForList("SELECT id FROM locations WHERE id=?", String.class, id).isEmpty()) {
+        throw invalid("Choose distinct product locations from the current Locations list.");
+      }
+    }
+    return distinct;
+  }
+
+  private static Integer optionalBoxSize(Object raw) {
+    if (raw == null) return null;
+    if (raw instanceof Number number) {
+      try {
+        int size = new BigDecimal(number.toString()).intValueExact();
+        if (size > 0) return size;
+      } catch (ArithmeticException | NumberFormatException ignored) {
+        // Reject fractions and values outside the database integer range.
+      }
+    }
+    throw invalid("Units per box must be a whole number from 1 to 2,147,483,647.");
   }
 
   void assertCanDelete(String productId) {

@@ -46,6 +46,7 @@ final class TestDatabaseSchema {
             CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(normalized_name);
             """);
     new ResourceDatabasePopulator(new ByteArrayResource(backOfficeMigration.getBytes(StandardCharsets.UTF_8)),
-        new ClassPathResource("db/migration/V14__back_office_stock_by_location.sql")).execute(source);
+        new ClassPathResource("db/migration/V14__back_office_stock_by_location.sql"),
+        new ClassPathResource("db/migration/V15__product_location_availability.sql")).execute(source);
   }
 }

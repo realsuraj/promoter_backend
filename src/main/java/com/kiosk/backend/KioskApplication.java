@@ -243,12 +243,19 @@ class ApiController {
     String query = """
         SELECT p.id,p.sku,p.name,p.image_url AS "imageUrl",c.name AS category,p.category_id AS "categoryId",
                p.product_role AS "role",p.total_quantity AS "totalQuantity",p.minimum_stock AS "minimumStock",
-               p.units_per_box AS "unitsPerBox",
+               p.units_per_box AS "unitsPerBox",p.available_at_all_locations,
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
         """;
     var products = productId == null ? all(query+" ORDER BY p.name,p.id") : all(query+" WHERE p.id=?",productId);
     var locations = all("SELECT id,name FROM locations ORDER BY name");
+    var availableLocations = new HashMap<String,List<String>>();
+    String assignmentQuery = "SELECT product_id,location_id FROM product_available_locations";
+    for (var row : productId == null ? all(assignmentQuery + " ORDER BY location_id")
+        : all(assignmentQuery + " WHERE product_id=? ORDER BY location_id",productId)) {
+      availableLocations.computeIfAbsent((String)row.get("product_id"), key -> new ArrayList<>())
+          .add((String)row.get("location_id"));
+    }
     var balances = new HashMap<String,Map<String,Integer>>();
     String stockQuery = "SELECT product_id,location_id,stock FROM product_location_stock";
     for (var row : productId == null ? all(stockQuery) : all(stockQuery+" WHERE product_id=?",productId)) {
@@ -257,10 +264,14 @@ class ApiController {
     }
     for (var product : products) {
       var stock = balances.getOrDefault(product.get("id"), Map.of());
+      var locationIds = Boolean.TRUE.equals(product.remove("available_at_all_locations")) ? null
+          : availableLocations.getOrDefault(product.get("id"), List.of());
+      product.put("locationIds", locationIds);
       var rows = new ArrayList<Map<String,Object>>();
       var summary = new StringJoiner(" / ");
       for (var location : locations) {
         String id = location.get("id").toString();
+        if (locationIds != null && !locationIds.contains(id)) continue;
         int quantity = stock.getOrDefault(id,0);
         rows.add(Map.of("locationId",id,"locationName",location.get("name"),"stock",quantity));
         summary.add(location.get("name") + ": " + quantity);
@@ -405,7 +416,7 @@ class ApiController {
   private static Map<String,Object> productFields(Map<String,Object> product) {
     var fields = new LinkedHashMap<String,Object>();
     for (String key : List.of("name","sku","categoryId","role","price","totalQuantity","minimumStock",
-        "productType","status","imageUrl","parentIds")) fields.put(key,product.get(key));
+        "productType","status","imageUrl","parentIds","unitsPerBox","locationIds")) fields.put(key,product.get(key));
     return fields;
   }
   private static int stockValue(Object raw) {
@@ -435,6 +446,7 @@ class ApiController {
       var kiosk = all("SELECT name FROM locations WHERE id=? FOR KEY SHARE",location);
       if (location.isBlank() || !seen.add(location) || kiosk.isEmpty())
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose distinct locations from the master list.");
+      ProductPricingService.requireAvailableAt(db,id,location);
       int quantity = stockValue(row.get("stock"));
       if (row.containsKey("expectedStock")) {
         db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING",id,location);

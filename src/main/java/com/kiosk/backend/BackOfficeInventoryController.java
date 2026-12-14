@@ -25,7 +25,6 @@ class BackOfficeInventoryController {
     this.audit = audit;
   }
 
-  record BoxSize(BigDecimal unitsPerBox) {}
   record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes) {}
   record Transfer(String requestId, String locationId, String productId, BigDecimal boxes) {}
 
@@ -40,22 +39,6 @@ class BackOfficeInventoryController {
         "unassignedBoxes", db.queryForObject("SELECT COALESCE(SUM(boxes),0) FROM back_office_stock", Long.class));
   }
 
-  @PutMapping("/products/{productId}/box-size")
-  @Transactional
-  void setBoxSize(HttpServletRequest request, @PathVariable String productId, @RequestBody BoxSize body) {
-    Principal actor = requireAdmin(request);
-    int size = quantity(body.unitsPerBox(), 1, "Units per box");
-    var product = lockProduct(productId);
-    Integer fixedSize = (Integer) product.get("units_per_box");
-    if (fixedSize != null) {
-      if (fixedSize == size) return;
-      throw conflict("The units per box for this product are already fixed.");
-    }
-    db.update("UPDATE products SET units_per_box=? WHERE id=?", size, productId);
-    audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
-        Map.of(), Map.of("unitsPerBox", size), Map.of());
-  }
-
   @PutMapping("/locations/{locationId}/products/{productId}/stock")
   @Transactional
   void setStock(HttpServletRequest request, @PathVariable String locationId, @PathVariable String productId,
@@ -66,6 +49,7 @@ class BackOfficeInventoryController {
     var product = lockProduct(productId);
     boxSize(product);
     String location = lockLocation(locationId);
+    ProductPricingService.requireAvailableAt(db, productId, locationId);
     int before = boxStock(locationId, productId);
     if (before != expected && before != boxes) throw conflict("Box stock changed. Refresh inventory and try again.");
     if (boxes == before) return;
@@ -97,6 +81,7 @@ class BackOfficeInventoryController {
     if (total > Integer.MAX_VALUE) throw badRequest("Send fewer boxes. The transfer exceeds the kiosk stock limit.");
     int units = (int) total;
     String location = lockLocation(body.locationId());
+    ProductPricingService.requireAvailableAt(db, body.productId(), body.locationId());
     int before = boxStock(body.locationId(), body.productId());
     if (boxes > before) throw conflict("There are not enough back-office boxes at this location.");
 
@@ -152,7 +137,7 @@ class BackOfficeInventoryController {
 
   private static int boxSize(Map<String, Object> product) {
     if (product.get("units_per_box") instanceof Integer size) return size;
-    throw conflict("Set the fixed units per box for this product first.");
+    throw conflict("This product is not configured for box stock.");
   }
 
   private static int quantity(BigDecimal input, int minimum, String label) {
