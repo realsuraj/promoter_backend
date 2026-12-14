@@ -26,7 +26,8 @@ class BackOfficeInventoryController {
   }
 
   record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes) {}
-  record Transfer(String requestId, String locationId, String productId, BigDecimal boxes) {}
+  record BoxSize(BigDecimal unitsPerBox, BigDecimal expectedUnitsPerBox) {}
+  record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox) {}
 
   @GetMapping
   @Transactional(readOnly = true)
@@ -37,6 +38,22 @@ class BackOfficeInventoryController {
             SELECT location_id AS "locationId",product_id AS "productId",boxes FROM back_office_location_stock
             """),
         "unassignedBoxes", db.queryForObject("SELECT COALESCE(SUM(boxes),0) FROM back_office_stock", Long.class));
+  }
+
+  @PutMapping("/products/{productId}/box-size")
+  @Transactional
+  void setBoxSize(HttpServletRequest request, @PathVariable String productId, @RequestBody BoxSize body) {
+    Principal actor = requireAdmin(request);
+    int size = quantity(body.unitsPerBox(), 1, "Units per box");
+    int expected = quantity(body.expectedUnitsPerBox(), 1, "Previous units per box");
+    var product = lockProduct(productId);
+    int before = boxSize(product);
+    if (before == size) return;
+    if (before != expected) throw conflict("The box size changed. Refresh inventory and try again.");
+
+    db.update("UPDATE products SET units_per_box=? WHERE id=?", size, productId);
+    audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
+        Map.of("unitsPerBox", before), Map.of("unitsPerBox", size), Map.of());
   }
 
   @PutMapping("/locations/{locationId}/products/{productId}/stock")
@@ -77,7 +94,11 @@ class BackOfficeInventoryController {
     }
 
     if (!"Active".equals(product.get("status"))) throw conflict("Activate the product before transferring stock.");
-    long total = (long) boxes * boxSize(product);
+    int size = boxSize(product);
+    if (body.expectedUnitsPerBox() != null && size != quantity(body.expectedUnitsPerBox(), 1, "Expected units per box")) {
+      throw conflict("The box size changed. Refresh inventory and try again.");
+    }
+    long total = (long) boxes * size;
     if (total > Integer.MAX_VALUE) throw badRequest("Send fewer boxes. The transfer exceeds the kiosk stock limit.");
     int units = (int) total;
     String location = lockLocation(body.locationId());
@@ -102,8 +123,7 @@ class BackOfficeInventoryController {
     if (recorded != 1) throw conflict("This transfer request ID has already been used.");
     audit.change(actor, UPDATE, INVENTORY, body.productId(), (String) product.get("name"),
         Map.of("boxes", before, "kioskStock", kioskBefore), Map.of("boxes", remaining, "kioskStock", kioskBefore + units),
-        Map.of("location", location,
-            "unitsPerBox", product.get("units_per_box"), "boxesSent", boxes, "unitsSent", units));
+        Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "unitsSent", units));
     return Map.of("unitsMoved", units);
   }
 

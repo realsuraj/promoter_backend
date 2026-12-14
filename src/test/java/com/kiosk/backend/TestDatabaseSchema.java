@@ -47,6 +47,7 @@ final class TestDatabaseSchema {
             """);
     new ResourceDatabasePopulator(new ByteArrayResource(backOfficeMigration.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V14__back_office_stock_by_location.sql"),
-        new ClassPathResource("db/migration/V15__product_location_availability.sql")).execute(source);
+        new ClassPathResource("db/migration/V15__product_location_availability.sql"),
+        new ClassPathResource("db/migration/V16__promoter_coordinate_approval.sql")).execute(source);
   }
 }

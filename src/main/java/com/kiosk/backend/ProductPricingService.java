@@ -89,7 +89,8 @@ final class ProductPricingService {
     if (!create) {
       var existing = database.queryForList("""
           SELECT sku,name,image_url AS "imageUrl",category_id AS "categoryId",
-            price,total_quantity AS "totalQuantity",product_role AS "role",product_type AS "productType",status
+            price,total_quantity AS "totalQuantity",product_role AS "role",product_type AS "productType",status,
+            units_per_box AS "unitsPerBox"
           FROM products WHERE id=? FOR UPDATE
           """, productId);
       if (existing.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Product not found.");
@@ -97,6 +98,8 @@ final class ProductPricingService {
       product.put("parentIds",database.queryForList(
           "SELECT parent_id FROM product_parents WHERE child_id=?",String.class,productId));
     }
+    Integer unitsPerBox = (Integer) product.get("unitsPerBox");
+    if (unitsPerBox == null) unitsPerBox = optionalBoxSize(changes.get("unitsPerBox"));
     product.putAll(changes);
     String role = Objects.toString(product.getOrDefault("role", "PARENT"));
     String name = Objects.toString(product.get("name"),"").trim();
@@ -108,7 +111,6 @@ final class ProductPricingService {
     if (name.isBlank() || name.length()>160 || sku.length()>80) throw invalid("Enter a product name of up to 160 characters.");
     if (!Set.of("Active","Inactive").contains(status) || !Set.of("SALE","PACKAGING").contains(type))
       throw invalid("Invalid product status or type.");
-    Integer unitsPerBox = create ? optionalBoxSize(changes.get("unitsPerBox")) : null;
     Set<String> locationIds = create ? selectedLocations(changes.get("locationIds")) : Set.of();
     String image = Objects.toString(product.get("imageUrl"),"").trim();
     if (!image.isBlank()) {
@@ -172,8 +174,9 @@ final class ProductPricingService {
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
           """,productId,sku,name,image,categoryId,price,quantity,role,status,type,unitsPerBox,locationIds.isEmpty());
       else database.update("""
-          UPDATE products SET sku=?,name=?,image_url=?,category_id=?,price=?,total_quantity=?,product_role=?,status=?,product_type=? WHERE id=?
-          """,sku,name,image,categoryId,price,quantity,role,status,type,productId);
+          UPDATE products SET sku=?,name=?,image_url=?,category_id=?,price=?,total_quantity=?,product_role=?,status=?,
+            product_type=?,units_per_box=? WHERE id=?
+          """,sku,name,image,categoryId,price,quantity,role,status,type,unitsPerBox,productId);
     } catch (DuplicateKeyException error) { throw new ResponseStatusException(HttpStatus.CONFLICT,"SKU already exists."); }
     for (String locationId : locationIds) {
       try {

@@ -151,8 +151,9 @@ class ApiController {
   private final JdbcTemplate db; private final TokenService tokens; private final BCryptPasswordEncoder encoder;
   private final LocationEvidenceService locationEvidence;
   private final ProductPricingService productPricing;
+  private final PromoterCoordinateRequests coordinateRequests;
   private final AuditEvents audit;
-  ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence,AuditEvents audit){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);this.audit=audit;}
+  ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence,AuditEvents audit){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);this.coordinateRequests=new PromoterCoordinateRequests(db,audit);this.audit=audit;}
   private Principal user(HttpServletRequest r){return (Principal)r.getAttribute("principal");}
   private Principal require(HttpServletRequest r,String role){Principal p=user(r);if(p==null||!("ADMIN".equals(role)?AccessRoles.isAdmin(p.role()):p.role().equals(role)))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Insufficient role");return p;}
   private Map<String,Object> one(String sql,Object... args){var rows=db.queryForList(sql,args);if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Record not found");return rows.get(0);}
@@ -184,6 +185,7 @@ class ApiController {
                CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
                presence_interval_minutes AS "presenceIntervalMinutes",status FROM promoter_details WHERE id=?
         """,p.promoterId());
+    m.put("coordinateRequestStatus",coordinateRequests.latestStatus(p.promoterId(),m.get("locationId")));
     m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);
     Instant now=Instant.now();
     LocationEvidenceService.applyTrackingAuthorization(m,now);
@@ -198,6 +200,11 @@ class ApiController {
     m.put("locationUploadToken",tokens.locationUploadToken(r.getHeader("Authorization").substring(7),
         uploadWindow,uploadWindow.plus(Duration.ofHours(25))));
     return m;
+  }
+
+  @Transactional @PostMapping("/promoter/kiosk-coordinate-requests")
+  Map<String,String> requestKioskCoordinates(HttpServletRequest request,@RequestBody PromoterCoordinateRequests.Submission submission) {
+    return coordinateRequests.submit(require(request,"PROMOTER"),submission);
   }
   @GetMapping("/promoter/dashboard") Map<String,Object> dashboard(HttpServletRequest r){Principal p=require(r,"PROMOTER");var result=one("SELECT COALESCE(SUM(s.total_amount),0) AS revenue, COALESCE(SUM((SELECT COALESCE(SUM(quantity),0) FROM sale_items i WHERE i.sale_id=s.id)),0) AS units FROM sales s JOIN promoters p ON p.id=s.promoter_id WHERE s.promoter_id=? AND s.status='CONFIRMED' AND s.deleted_at IS NULL AND CAST((s.created_at AT TIME ZONE 'UTC' AT TIME ZONE p.shift_timezone) AS DATE)=CAST((CURRENT_TIMESTAMP AT TIME ZONE p.shift_timezone) AS DATE)",p.promoterId());return Map.of("todayRevenue",result.get("revenue"),"unitsSold",result.get("units"));}
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
@@ -306,7 +313,13 @@ class ApiController {
   @GetMapping("/admin/promoters")
   List<Map<String,Object>> promoters(HttpServletRequest request) {
     require(request,"ADMIN");
-    return all(PROMOTER_FIELDS + " ORDER BY name");
+    var promoters = all(PROMOTER_FIELDS + " ORDER BY name");
+    var pending = coordinateRequests.pendingByPromoter();
+    for (var promoter : promoters) {
+      var coordinateRequest = pending.get(promoter.get("id"));
+      if (coordinateRequest != null) promoter.put("coordinateRequest",coordinateRequest);
+    }
+    return promoters;
   }
 
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
@@ -565,8 +578,18 @@ class ApiController {
     var fields = new HashMap<>(before);
     fields.putAll(body);
     var promoter = savePromoter(id,fields,false);
+    if (!Objects.equals(before.get("locationId"),promoter.get("locationId")) || !"Active".equals(promoter.get("status")) ||
+        !Objects.equals(before.get("latitude"),promoter.get("latitude")) || !Objects.equals(before.get("longitude"),promoter.get("longitude"))) {
+      coordinateRequests.cancelPending(actor,id);
+    }
     auditPromoter(actor,UPDATE,before,promoter);
     return promoter;
+  }
+
+  @Transactional @PatchMapping("/admin/promoters/{id}/kiosk-coordinate-requests/{requestId}")
+  Map<String,String> reviewKioskCoordinates(HttpServletRequest request,@PathVariable String id,@PathVariable String requestId,
+      @RequestBody PromoterCoordinateRequests.Review review) {
+    return coordinateRequests.review(require(request,"ADMIN"),id,requestId,review);
   }
 
   @Transactional @PatchMapping("/admin/promoters/{id}/password")
