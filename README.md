@@ -33,7 +33,7 @@ $env:ADMIN_USERNAME = "your-admin-login"
 $env:ADMIN_PASSWORD = "use-a-unique-password-of-12-or-more-characters"
 ```
 
-New promoters sign in with their employee code. Admins supply an `initialPassword` of at least 12 characters and up to 72 UTF-8 bytes when creating a promoter. Changing the employee code also changes the login.
+Promoters sign in with their employee code. Admins can set the online password when creating a promoter or through **Set online password** in the Promoters list. The password must have at least 8 characters and at most 72 UTF-8 bytes. Changing the employee code also changes the login.
 
 ## Data model and recovery
 

@@ -89,7 +89,7 @@ class AttendanceDayTest {
     assertEquals("LOCATION_STALE",result.get("presenceStatus"));
   }
 
-  @Test void adminCadenceChangeRecalculatesCurrentDayAndKeepsHistoricalCadence() {
+  @Test void adminScheduleChangeUpdatesCurrentDayAndKeepsHistoricalAssignment() {
     LocalDate today=LocalDate.now(ZoneOffset.UTC);
     var repository=new AttendanceDayRepository(db);
     var assignment=Map.<String,Object>of("timezone","UTC","shiftStart","09:00","shiftEnd","17:00",
@@ -99,14 +99,31 @@ class AttendanceDayTest {
     var request=new org.springframework.mock.web.MockHttpServletRequest();
     request.setAttribute("principal",new Principal("admin","admin","ADMIN","Admin",null));
     var controller=new ApiController(db,null,null,evidence,org.mockito.Mockito.mock(AuditEvents.class));
-    controller.editPromoter(request,"p",Map.of("presenceIntervalMinutes",1));
+    controller.editPromoter(request,"p",Map.of("presenceIntervalMinutes",1,"shiftEndsAt","00:00"));
 
     assertEquals(15,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,historical));
     assertEquals(1,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,current));
+    assertEquals(today.minusDays(1).atTime(17,0),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,historical));
+    assertEquals(today.plusDays(1).atStartOfDay(),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,current));
 
     db.update("DELETE FROM attendance_days WHERE id=?",current);
     repository.ensure("p",today.atTime(9,0).toInstant(ZoneOffset.UTC),assignment);
     assertEquals(1,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,current));
+    assertEquals(today.plusDays(1).atStartOfDay(),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,current));
+  }
+
+  @Test void extendingShiftMovesExistingOvertimeFixIntoRegularAttendance() {
+    sample("p","2026-12-11T22:15:00Z",19.076,5,false,1);
+    var service=at("2026-12-11T22:30:00Z");
+    assertEquals(15,service.detail("p",day).get("overtimeMinutes"));
+
+    new AttendanceDayRepository(db).updateCurrentSchedule("p",Instant.parse("2026-12-11T22:13:00Z"),
+        LocalTime.of(9,0),LocalTime.MIDNIGHT,ZoneOffset.UTC,15);
+    var corrected=service.detail("p",day);
+    assertEquals("2026-12-12T00:00:00Z",corrected.get("shiftEnd"));
+    assertEquals(List.of(),corrected.get("overtimeIntervals"));
+    assertEquals(15,corrected.get("verifiedMinutes"));
+    assertEquals(1,corrected.get("sampleCount"));
   }
 
   @Test void deletingAttendanceHidesExistingEvidenceAndKeepsOtherDays() {

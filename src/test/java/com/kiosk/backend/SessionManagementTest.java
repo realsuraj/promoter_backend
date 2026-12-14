@@ -16,6 +16,7 @@ import java.nio.file.Path;
 import java.util.Map;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class SessionManagementTest {
@@ -73,6 +74,49 @@ class SessionManagementTest {
     db.update("UPDATE auth_sessions SET expires_at_epoch_ms=0");
     assertNull(tokens.verify(login.get("accessToken").toString()));
     assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> tokens.refresh(login.get("refreshToken").toString()));
+  }
+
+  @Test void administratorCanResetPromoterPasswordAndRevokePriorSessions() throws Exception {
+    db.update("INSERT INTO promoters(id,employee_code,name) VALUES('p','EMP','Promoter')");
+    db.update("INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id) VALUES('p-user','EMP',?,'PROMOTER','Promoter','p')",encoder.encode(PASSWORD));
+    var previous = tokens.login("EMP",PASSWORD);
+    String admin = tokens.login("admin",PASSWORD).get("accessToken").toString();
+    String replacement = "Test9!Ab";
+
+    mvc.perform(patch("/api/v1/admin/promoters/p/password")
+        .header("Authorization","Bearer "+previous.get("accessToken"))
+        .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("password",replacement))))
+        .andExpect(status().isForbidden());
+    mvc.perform(patch("/api/v1/admin/promoters/p/password")
+        .header("Authorization","Bearer "+admin).contentType(MediaType.APPLICATION_JSON)
+        .content("{\"password\":\"Test9!A\"}")).andExpect(status().isBadRequest());
+    assertNotNull(tokens.verify(previous.get("accessToken").toString()));
+    mvc.perform(patch("/api/v1/admin/promoters/p/password")
+        .header("Authorization","Bearer "+admin)
+        .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("password",replacement))))
+        .andExpect(status().isNoContent()).andExpect(content().string(""));
+
+    assertNull(tokens.verify(previous.get("accessToken").toString()));
+    assertThrows(org.springframework.web.server.ResponseStatusException.class,
+        () -> tokens.refresh(previous.get("refreshToken").toString()));
+    mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+        .content(mapper.writeValueAsString(Map.of("login","EMP","password",PASSWORD))))
+        .andExpect(status().isUnauthorized());
+    mvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
+        .content(mapper.writeValueAsString(Map.of("login","EMP","password",replacement))))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value("PROMOTER"))
+        .andExpect(jsonPath("$.user.id").value("p-user"));
+  }
+
+  @Test void administratorCanSetUpOnlineLoginForExistingPromoterWithoutAnAccount() throws Exception {
+    db.update("INSERT INTO promoters(id,employee_code,name) VALUES('p','EMP','Promoter')");
+    String admin = tokens.login("admin",PASSWORD).get("accessToken").toString();
+    mvc.perform(patch("/api/v1/admin/promoters/p/password")
+        .header("Authorization","Bearer "+admin)
+        .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of("password",PASSWORD))))
+        .andExpect(status().isNoContent());
+    var result = tokens.login("EMP",PASSWORD);
+    assertEquals("p",tokens.verify(result.get("accessToken").toString()).promoterId());
   }
 
   @Test void backgroundCredentialIsLocationOnlyAndRevokedWithItsSession() {

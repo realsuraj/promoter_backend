@@ -67,13 +67,17 @@ record Principal(String id, String login, String role, String name, String promo
 class TokenService {
   private final String secret; private final JdbcTemplate db; private final BCryptPasswordEncoder encoder;
   TokenService(String secret,JdbcTemplate db,BCryptPasswordEncoder encoder){this.secret=secret;this.db=db;this.encoder=encoder;}
-  synchronized Map<String,Object> login(String login,String password) {
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE LOWER(u.login)=LOWER(?) AND (u.role IN ('ADMIN','SUPER_ADMIN') OR p.status='Active')",login);
+  @Transactional
+  Map<String,Object> login(String login,String password) {
+    var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
+    if (accountIds.isEmpty() || password == null)
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
     return tokens(p);
   }
-  synchronized Map<String,Object> tokens(Principal p) {
+  Map<String,Object> tokens(Principal p) {
     String sessionId=UUID.randomUUID().toString(), refreshToken=UUID.randomUUID().toString();
     Instant refreshExpiry=Instant.now().plus(Duration.ofDays(30));
     db.update("INSERT INTO auth_sessions(id,user_id,refresh_token_hash,expires_at_epoch_ms) VALUES(?,?,?,?)",sessionId,p.id(),hash(refreshToken),refreshExpiry.toEpochMilli());
@@ -124,7 +128,12 @@ class TokenService {
     return tokenResponse(principal,Objects.toString(row.get("id")),next);
   }
   synchronized void logout(String value){if(value!=null&&!value.isBlank())db.update("UPDATE auth_sessions SET revoked_at_epoch_ms=? WHERE refresh_token_hash=? AND revoked_at_epoch_ms IS NULL",System.currentTimeMillis(),hash(value));}
-  synchronized void changePassword(Principal p,String current,String next){String currentHash=db.queryForObject("SELECT password_hash FROM app_users WHERE id=?",String.class,p.id());if(!encoder.matches(current,currentHash))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Current password is incorrect");if(next==null||next.length()<8)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"New password must contain at least 8 characters");db.update("UPDATE app_users SET password_hash=? WHERE id=?",encoder.encode(next),p.id());db.update("UPDATE auth_sessions SET revoked_at_epoch_ms=? WHERE user_id=? AND revoked_at_epoch_ms IS NULL",System.currentTimeMillis(),p.id());}
+  synchronized void changePassword(Principal p,String current,String next){String currentHash=db.queryForObject("SELECT password_hash FROM app_users WHERE id=? FOR UPDATE",String.class,p.id());if(!encoder.matches(current,currentHash))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Current password is incorrect");if(next==null||next.length()<8)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"New password must contain at least 8 characters");db.update("UPDATE app_users SET password_hash=? WHERE id=?",encoder.encode(next),p.id());revokeSessions(p.id());}
+
+  void revokeSessions(String userId) {
+    db.update("UPDATE auth_sessions SET revoked_at_epoch_ms=? WHERE user_id=? AND revoked_at_epoch_ms IS NULL",
+        System.currentTimeMillis(),userId);
+  }
   private String hash(String value){try{return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));}catch(Exception error){throw new IllegalStateException(error);}}
 }
 
@@ -535,6 +544,31 @@ class ApiController {
     return promoter;
   }
 
+  @Transactional @PatchMapping("/admin/promoters/{id}/password")
+  @ResponseStatus(HttpStatus.NO_CONTENT)
+  void setPromoterPassword(HttpServletRequest request, @PathVariable String id, @RequestBody Map<String,Object> body) {
+    Principal actor = require(request,"ADMIN");
+    String password = validPromoterPassword(body.get("password"));
+    var promoter = one("SELECT employee_code,name FROM promoters WHERE id=? FOR UPDATE",id);
+    var accounts = db.queryForList("SELECT id FROM app_users WHERE promoter_id=? AND role='PROMOTER'",String.class,id);
+    String passwordHash = encoder.encode(password);
+    if (accounts.isEmpty()) {
+      try {
+        db.update("""
+            INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id)
+            VALUES(?,?,?,'PROMOTER',?,?)
+            """,id(),promoter.get("employee_code"),passwordHash,promoter.get("name"),id);
+      } catch (DuplicateKeyException error) {
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"Employee ID or login already exists.");
+      }
+    } else {
+      String userId = accounts.get(0);
+      db.update("UPDATE app_users SET password_hash=? WHERE id=?",passwordHash,userId);
+      tokens.revokeSessions(userId);
+    }
+    audit.record(actor,CHANGE_PASSWORD,PROMOTER,id,promoter.get("name").toString(),Map.of());
+  }
+
   private void auditPromoter(Principal actor, AuditEvents.Action action, Map<String,Object> before, Map<String,Object> after) {
     var record = after.isEmpty() ? before : after;
     var previous = new LinkedHashMap<>(before);
@@ -554,9 +588,7 @@ class ApiController {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter a valid employee ID, name and status.");
     if (locationId.equals("__unassigned__") || all("SELECT id FROM locations WHERE id=?",locationId).isEmpty())
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select a kiosk from the location list.");
-    String password = Objects.toString(fields.get("initialPassword"),"");
-    if (create && (password.isBlank() || password.length()<12 || password.getBytes(StandardCharsets.UTF_8).length>72))
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Supply an initial password of at least 12 characters and at most 72 bytes.");
+    String password = create ? validPromoterPassword(fields.get("initialPassword")) : null;
     int hours;
     try {
       hours = new BigDecimal(fields.getOrDefault("targetHours",8).toString()).intValueExact();
@@ -592,13 +624,19 @@ class ApiController {
           """,id(),code,encoder.encode(password),name,id);
       else {
         db.update("UPDATE app_users SET login=?,display_name=? WHERE promoter_id=?",code,name,id);
-        var workDate=LocationEvidenceService.workDate(LocalDateTime.now(ZoneId.of(timezone)),shiftStart,shiftEnd);
-        new AttendanceDayRepository(db).updateCadence(id,workDate,interval);
+        new AttendanceDayRepository(db).updateCurrentSchedule(id,Instant.now(),shiftStart,shiftEnd,ZoneId.of(timezone),interval);
       }
     } catch (DuplicateKeyException ex) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Employee ID or login already exists.");
     }
     return one(PROMOTER_FIELDS + " WHERE id=?",id);
+  }
+
+  private static String validPromoterPassword(Object value) {
+    if (!(value instanceof String password) || password.isBlank() || password.length()<8 ||
+        password.getBytes(StandardCharsets.UTF_8).length>72)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Use a password of at least 8 characters and at most 72 bytes.");
+    return password;
   }
 
   private static Double validOptionalCoordinate(Map<String,Object> body,String field,double min,double max){Object raw=body.get(field);if(raw==null||Objects.toString(raw).isBlank())return null;double value;try{value=raw instanceof Number number?number.doubleValue():Double.parseDouble(Objects.toString(raw));}catch(Exception error){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,field+" must be numeric when provided");}if(!Double.isFinite(value)||value<min||value>max)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,field+" must be between "+min+" and "+max);return value;}
