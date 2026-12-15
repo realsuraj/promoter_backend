@@ -1,9 +1,9 @@
 FROM maven:3.9-eclipse-temurin-17 AS build
 WORKDIR /src
 COPY pom.xml .
-RUN --mount=type=cache,target=/root/.m2 mvn -B dependency:go-offline
+COPY .mvn/ci-settings.xml .mvn/ci-settings.xml
 COPY src ./src
-RUN --mount=type=cache,target=/root/.m2 mvn -B package -DskipTests
+RUN --mount=type=cache,target=/root/.m2 mvn -s .mvn/ci-settings.xml -B -ntp package -DskipTests
 
 FROM eclipse-temurin:17-jre-noble
 WORKDIR /app

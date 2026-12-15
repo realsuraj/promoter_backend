@@ -22,7 +22,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Run Java tests
-        run: docker run --rm -v "$PWD:/workspace" -w /workspace maven:3.9-eclipse-temurin-17 mvn -B test
+        run: docker run --rm -v "$PWD:/workspace" -w /workspace maven:3.9-eclipse-temurin-17 mvn -s .mvn/ci-settings.xml -B -ntp test
       - name: Validate deployment configuration
         env:
           KIOSK_IMAGE: kiosk-backend:check
