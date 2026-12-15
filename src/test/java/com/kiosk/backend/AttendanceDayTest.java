@@ -103,6 +103,7 @@ class AttendanceDayTest {
 
     assertEquals(15,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,historical));
     assertEquals(1,db.queryForObject("SELECT presence_interval_minutes FROM attendance_days WHERE id=?",Integer.class,current));
+    assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM attendance_interval_changes",Integer.class));
     assertEquals(today.minusDays(1).atTime(17,0),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,historical));
     assertEquals(today.plusDays(1).atStartOfDay(),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,current));
 
@@ -112,13 +113,50 @@ class AttendanceDayTest {
     assertEquals(today.plusDays(1).atStartOfDay(),db.queryForObject("SELECT shift_end FROM attendance_days WHERE id=?",LocalDateTime.class,current));
   }
 
+  @Test void midShiftCadenceChangesUseCaptureTimeEvenForLateUploads() {
+    db.update("UPDATE promoters SET presence_interval_minutes=1");
+    sample("p","2026-12-11T09:58:30Z",19.076,5,false,1);
+    var repository=new AttendanceDayRepository(db);
+    repository.updateCurrentSchedule("p",Instant.parse("2026-12-11T10:02:00Z"),
+        LocalTime.of(9,0),LocalTime.of(17,0),ZoneOffset.UTC,1,5);
+    sample("p","2026-12-11T09:59:30Z",19.076,5,false,2);
+    sample("p","2026-12-11T10:02:00Z",19.076,5,false,3);
+    sample("p","2026-12-11T10:06:00Z",19.076,5,false,4);
+    repository.updateCurrentSchedule("p",Instant.parse("2026-12-11T10:11:30Z"),
+        LocalTime.of(9,0),LocalTime.of(17,0),ZoneOffset.UTC,5,10);
+    sample("p","2026-12-11T10:10:30Z",19.076,5,false,5);
+    sample("p","2026-12-11T10:11:30Z",19.076,5,false,6);
+
+    var result=at("2026-12-11T10:20:00Z").detail("p",day);
+    var intervals=(List<Map<String,Object>>)result.get("intervals");
+    assertEquals(List.of("09:58/09:59","09:59/10:00","10:02/10:05","10:05/10:10","10:10/10:11","10:11/10:20"),
+        intervals.stream().map(slot -> slot.get("from").toString().substring(11,16)+"/"+slot.get("to").toString().substring(11,16)).toList());
+    assertEquals("2026-12-11T10:11:30Z",intervals.get(4).get("to"));
+    assertEquals("2026-12-11T10:11:30Z",intervals.get(5).get("from"));
+    assertEquals(List.of(1,1,3,5,1,9),intervals.stream().map(slot -> slot.get("creditedMinutes")).toList());
+    assertEquals(20,result.get("verifiedMinutes"));
+    assertEquals(10,result.get("presenceIntervalMinutes"));
+    assertEquals(6,result.get("sampleCount"));
+  }
+
+  @Test void cadenceChangesBeforeTheDayExistsAreAppliedToLateFirstFix() {
+    new AttendanceDayRepository(db).updateCurrentSchedule("p",Instant.parse("2026-12-11T10:00:00Z"),
+        LocalTime.of(9,0),LocalTime.of(17,0),ZoneOffset.UTC,1,5);
+    db.update("UPDATE promoters SET presence_interval_minutes=5");
+    sample("p","2026-12-11T09:58:30Z",19.076,5,false,1);
+    var result=at("2026-12-11T10:00:00Z").detail("p",day);
+    assertEquals(1,result.get("verifiedMinutes"));
+    assertEquals(5,result.get("presenceIntervalMinutes"));
+    assertEquals(59,result.get("missingIntervals"));
+  }
+
   @Test void extendingShiftMovesExistingOvertimeFixIntoRegularAttendance() {
     sample("p","2026-12-11T22:15:00Z",19.076,5,false,1);
     var service=at("2026-12-11T22:30:00Z");
     assertEquals(15,service.detail("p",day).get("overtimeMinutes"));
 
     new AttendanceDayRepository(db).updateCurrentSchedule("p",Instant.parse("2026-12-11T22:13:00Z"),
-        LocalTime.of(9,0),LocalTime.MIDNIGHT,ZoneOffset.UTC,15);
+        LocalTime.of(9,0),LocalTime.MIDNIGHT,ZoneOffset.UTC,15,15);
     var corrected=service.detail("p",day);
     assertEquals("2026-12-12T00:00:00Z",corrected.get("shiftEnd"));
     assertEquals(List.of(),corrected.get("overtimeIntervals"));

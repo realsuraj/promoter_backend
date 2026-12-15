@@ -15,6 +15,39 @@ final class AttendanceDayService {
   AttendanceDayService(JdbcTemplate db) { this(db,Clock.systemUTC()); }
   AttendanceDayService(JdbcTemplate db,Clock clock) { this.db=db; this.clock=clock; }
   private record Key(String promoter,LocalDate date) {}
+  private record IntervalChange(Instant at,int previousMinutes,int minutes) {}
+  private record Slot(Instant start,Instant end) {}
+
+  private static final class Cadence {
+    private final int initialMinutes;
+    private final NavigableMap<Instant,Integer> changes=new TreeMap<>();
+
+    Cadence(int defaultMinutes,List<IntervalChange> history) {
+      initialMinutes=history.isEmpty() ? defaultMinutes : history.get(0).previousMinutes();
+      history.forEach(change -> changes.put(change.at(),change.minutes()));
+    }
+
+    int minutesAt(Instant at) {
+      return minutesFor(changes.floorEntry(at));
+    }
+
+    Slot slotAt(Instant at,Instant anchor,Instant limit) {
+      var change=changes.floorEntry(at);
+      long seconds=minutesFor(change)*60L;
+      long step=Math.floorDiv(Duration.between(anchor,at).getSeconds(),seconds);
+      Instant from=anchor.plusSeconds(step*seconds),to=from.plusSeconds(seconds);
+      // Keep the usual shift-aligned grid and split the slot that crosses an edit.
+      if(change!=null) from=max(from,change.getKey());
+      Instant nextChange=changes.higherKey(at);
+      if(nextChange!=null) to=min(to,nextChange);
+      if(limit!=null) to=min(to,limit);
+      return new Slot(from,to);
+    }
+
+    private int minutesFor(Map.Entry<Instant,Integer> change) {
+      return change==null ? initialMinutes : change.getValue();
+    }
+  }
 
   List<Map<String,Object>> days(LocalDate from,LocalDate to,String promoterId) {
     return load(from,to,promoterId,false);
@@ -43,8 +76,10 @@ final class AttendanceDayService {
     var now=clock.instant().atZone(LocationEvidenceService.zone(profile.get("shift_timezone")));
     LocalDate day=LocationEvidenceService.workDate(now.toLocalDateTime(),
         LocationEvidenceService.time(profile.get("shift_starts_at")),LocationEvidenceService.time(profile.get("shift_ends_at")));
+    var key=new Key(promoterId,day);
     return days(day,day,promoterId).stream().findFirst()
-        .orElseGet(() -> summarize(new Key(promoterId,day),profile,List.of(),List.of(),false));
+        .orElseGet(() -> summarize(key,profile,List.of(),List.of(),
+            intervalChanges(day,day,promoterId).getOrDefault(key,List.of()),false));
   }
 
   List<Map<String,Object>> history(String promoterId) {
@@ -112,14 +147,32 @@ final class AttendanceDayService {
     var keys=new ArrayList<>(groups.keySet());
     keys.removeIf(key -> groups.get(key).isEmpty() && !reportsByDay.containsKey(key));
     keys.sort(Comparator.comparing(Key::date).reversed().thenComparing(k -> profiles.get(k.promoter()).get("name").toString()).thenComparing(Key::promoter));
+    if(keys.isEmpty()) return List.of();
+    var changes=intervalChanges(from,to,promoterId);
     var result=new ArrayList<Map<String,Object>>();
     for(var key:keys) result.add(summarize(key,settings.get(key),groups.get(key),
-        reportsByDay.getOrDefault(key,List.of()),includeDetails));
+        reportsByDay.getOrDefault(key,List.of()),changes.getOrDefault(key,List.of()),includeDetails));
     return result;
   }
 
+  private Map<Key,List<IntervalChange>> intervalChanges(LocalDate from,LocalDate to,String promoterId) {
+    var groups=new HashMap<Key,List<IntervalChange>>();
+    var start=java.sql.Date.valueOf(from);
+    var end=java.sql.Date.valueOf(to);
+    db.query("""
+        SELECT promoter_id,work_date,effective_at,previous_minutes,interval_minutes
+        FROM attendance_interval_changes WHERE work_date>=? AND work_date<=?
+        """ + (promoterId==null ? "" : " AND promoter_id=?") + " ORDER BY effective_at,id",row -> {
+      var key=new Key(row.getString("promoter_id"),row.getObject("work_date",LocalDate.class));
+      groups.computeIfAbsent(key,ignored -> new ArrayList<>()).add(
+          new IntervalChange(row.getObject("effective_at",OffsetDateTime.class).toInstant(),
+              row.getInt("previous_minutes"),row.getInt("interval_minutes")));
+    },promoterId==null ? new Object[]{start,end} : new Object[]{start,end,promoterId});
+    return groups;
+  }
+
   private Map<String,Object> summarize(Key key,Map<String,Object> profile,List<Map<String,Object>> samples,
-      List<Map<String,Object>> reports,boolean details) {
+      List<Map<String,Object>> reports,List<IntervalChange> intervalChanges,boolean details) {
     Instant now=clock.instant();
     var window=bounds(key.date(),profile);
     Instant start=window[0],end=window[1];
@@ -127,29 +180,29 @@ final class AttendanceDayService {
     int scheduled=(int)Duration.between(start,end).toMinutes();
     int target=profile.get("target_minutes") instanceof Number n ? n.intValue() : ((Number)profile.get("target_hours")).intValue()*60;
     int expected=target;
-    int intervalMinutes=LocationEvidenceService.presenceInterval(profile.get("presence_interval_minutes"));
-    long intervalSeconds=intervalMinutes*60L;
+    var cadence=new Cadence(LocationEvidenceService.presenceInterval(profile.get("presence_interval_minutes")),intervalChanges);
+    int intervalMinutes=cadence.minutesAt(now);
     int recorded=0,missing=0,overtime=0;
     Instant first=null,lastPresent=null,lastSample=null;
     String currentStatus=profile.get("latitude") instanceof Number && profile.get("longitude") instanceof Number ? "NOT_STARTED" : "LOCATION_UNCONFIGURED";
     var timeline=new ArrayList<Map<String,Object>>();
     var outside=new ArrayList<Map<String,Object>>();
-    var regularSlots=new TreeMap<Instant,List<Map<String,Object>>>();
-    var overtimeSlots=new TreeMap<Instant,List<Map<String,Object>>>();
+    var regularSlots=new LinkedHashMap<Slot,List<Map<String,Object>>>();
+    var overtimeSlots=new LinkedHashMap<Slot,List<Map<String,Object>>>();
     var overtimeTimeline=new ArrayList<Map<String,Object>>();
     for(var sample:samples) {
       Instant at=instant(sample.get("captured_at"));
       boolean outsideShift=at.isBefore(start) || !at.isBefore(end);
       if(outsideShift && details) outside.add(sampleView(sample,zone,profile));
-      Instant anchor=at.isBefore(end) ? start : end;
-      long steps=Math.floorDiv(Duration.between(anchor,at).toMillis(),intervalSeconds*1000);
-      Instant slot=anchor.plusSeconds(steps*intervalSeconds);
+      Slot slot=at.isBefore(end) ? cadence.slotAt(at,start,end) : cadence.slotAt(at,end,null);
       (outsideShift ? overtimeSlots : regularSlots).computeIfAbsent(slot,ignored -> new ArrayList<>()).add(sample);
       if(!at.isAfter(now)) { lastSample=at; currentStatus=attendanceStatus(sample,profile); }
     }
-    for(Instant slotStart=start;slotStart.isBefore(end);slotStart=slotStart.plusSeconds(intervalSeconds)) {
-      Instant slotEnd=min(end,slotStart.plusSeconds(intervalSeconds));
-      var fixes=regularSlots.get(slotStart);
+    for(Instant at=start;at.isBefore(end);) {
+      Slot slot=cadence.slotAt(at,start,end);
+      Instant slotStart=slot.start(),slotEnd=slot.end();
+      at=slotEnd;
+      var fixes=regularSlots.get(slot);
       if(fixes==null) {
         if(!now.isBefore(slotEnd)) missing++;
         continue;
@@ -159,7 +212,8 @@ final class AttendanceDayService {
       String status=attendanceStatus(displayed,profile);
       int credit=0;
       if(latest!=null && "WITHIN_GEOFENCE".equals(status)) {
-        credit=(int)Duration.between(slotStart,slotEnd).toMinutes();
+        // Count whole minute boundaries so splitting a covered minute does not lose it.
+        credit=(int)(Duration.between(start,slotEnd).toMinutes()-Duration.between(start,slotStart).toMinutes());
         recorded+=credit;
         Instant captured=instant(latest.get("captured_at"));
         if(first==null) first=captured;
@@ -170,7 +224,7 @@ final class AttendanceDayService {
       }
     }
     for(var entry:overtimeSlots.entrySet()) {
-      Instant slotStart=entry.getKey(),slotEnd=slotStart.plusSeconds(intervalSeconds);
+      Instant slotStart=entry.getKey().start(),slotEnd=entry.getKey().end();
       var fixes=entry.getValue();
       var latest=latestBy(fixes,now);
       var displayed=latest==null ? fixes.get(fixes.size()-1) : latest;
@@ -190,7 +244,7 @@ final class AttendanceDayService {
         : recorded>0 ? "PARTIAL" : !reports.isEmpty() ? "PUNCH_RECORDED" : samples.isEmpty()
         ? (now.isBefore(end) ? "NOT_STARTED" : "NO_RECORDED_PRESENCE") : "GPS_RECORDED";
     if(!reports.isEmpty() && "NOT_STARTED".equals(currentStatus)) currentStatus="WAITING_FOR_GPS";
-    if(lastSample!=null && now.isBefore(end) && !now.isBefore(start) && now.isAfter(lastSample.plusSeconds(intervalSeconds+300))) currentStatus="LOCATION_STALE";
+    if(lastSample!=null && now.isBefore(end) && !now.isBefore(start) && now.isAfter(lastSample.plusSeconds(intervalMinutes*60L+300))) currentStatus="LOCATION_STALE";
     var result=new LinkedHashMap<String,Object>();
     result.put("id",key.promoter()+"/"+key.date());result.put("promoterId",key.promoter());
     result.put("promoter",profile.get("name"));result.put("employeeCode",profile.get("employee_code"));

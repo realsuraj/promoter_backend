@@ -37,16 +37,24 @@ final class AttendanceDayRepository {
     return id;
   }
 
-  void updateCurrentSchedule(String promoterId,Instant now,LocalTime starts,LocalTime ends,ZoneId zone,int intervalMinutes) {
+  void updateCurrentSchedule(String promoterId,Instant now,LocalTime starts,LocalTime ends,ZoneId zone,
+      int previousIntervalMinutes,int intervalMinutes) {
     var schedule=new ShiftSchedule(starts,ends,zone);
     LocalDate day=schedule.workDate(now);
+    var workDate=java.sql.Date.valueOf(day);
+    if(previousIntervalMinutes!=intervalMinutes) {
+      db.update("""
+          INSERT INTO attendance_interval_changes(promoter_id,work_date,effective_at,previous_minutes,interval_minutes)
+          VALUES(?,?,?,?,?)
+          """,promoterId,workDate,now.atOffset(ZoneOffset.UTC),previousIntervalMinutes,intervalMinutes);
+    }
     var shiftStart=schedule.start(day);
     var shiftEnd=schedule.end(day);
     db.update("""
         UPDATE attendance_days SET shift_start=?,shift_end=?,timezone=?,presence_interval_minutes=?
         WHERE promoter_id=? AND work_date=?
           AND (shift_start<>? OR shift_end<>? OR timezone<>? OR presence_interval_minutes<>?)
-        """,shiftStart,shiftEnd,zone.getId(),intervalMinutes,promoterId,java.sql.Date.valueOf(day),
+        """,shiftStart,shiftEnd,zone.getId(),intervalMinutes,promoterId,workDate,
         shiftStart,shiftEnd,zone.getId(),intervalMinutes);
   }
 

@@ -620,6 +620,11 @@ class ApiController {
     var fields = new HashMap<>(before);
     fields.putAll(body);
     var promoter = savePromoter(id,fields,false);
+    new AttendanceDayRepository(db).updateCurrentSchedule(id,Instant.now(),
+        LocationEvidenceService.time(promoter.get("shiftStartsAt")),LocationEvidenceService.time(promoter.get("shiftEndsAt")),
+        LocationEvidenceService.zone(promoter.get("shiftTimezone")),
+        LocationEvidenceService.presenceInterval(before.get("presenceIntervalMinutes")),
+        LocationEvidenceService.presenceInterval(promoter.get("presenceIntervalMinutes")));
     if (!Objects.equals(before.get("locationId"),promoter.get("locationId")) || !"Active".equals(promoter.get("status")) ||
         !Objects.equals(before.get("latitude"),promoter.get("latitude")) || !Objects.equals(before.get("longitude"),promoter.get("longitude"))) {
       coordinateRequests.cancelPending(actor,id);
@@ -712,10 +717,7 @@ class ApiController {
           INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id)
           VALUES(?,?,?,'PROMOTER',?,?)
           """,id(),code,encoder.encode(password),name,id);
-      else {
-        db.update("UPDATE app_users SET login=?,display_name=? WHERE promoter_id=?",code,name,id);
-        new AttendanceDayRepository(db).updateCurrentSchedule(id,Instant.now(),shiftStart,shiftEnd,ZoneId.of(timezone),interval);
-      }
+      else db.update("UPDATE app_users SET login=?,display_name=? WHERE promoter_id=?",code,name,id);
     } catch (DuplicateKeyException ex) {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Employee ID or login already exists.");
     }

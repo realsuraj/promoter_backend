@@ -30,6 +30,9 @@ final class TestDatabaseSchema {
         new ClassPathResource("db/migration/V8__one_minute_presence_sampling.sql"),
         new ClassPathResource("db/migration/V9__delete_attendance_evidence.sql"),
         new ClassPathResource("db/migration/V17__location_event_punch_time.sql")).execute(source);
+    String intervalHistory=new ClassPathResource("db/migration/V19__attendance_interval_history.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replaceAll("(?s)-- POSTGRESQL_BACKFILL_START.*?-- POSTGRESQL_BACKFILL_END", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(intervalHistory.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 
   static void populateBeforeSuperAdmin(DataSource source) throws IOException {
