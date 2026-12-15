@@ -15,7 +15,6 @@ final class AttendanceDayService {
   AttendanceDayService(JdbcTemplate db) { this(db,Clock.systemUTC()); }
   AttendanceDayService(JdbcTemplate db,Clock clock) { this.db=db; this.clock=clock; }
   private record Key(String promoter,LocalDate date) {}
-  private enum OvertimeCredit { NONE, VERIFIED, UNVERIFIED }
 
   List<Map<String,Object>> days(LocalDate from,LocalDate to,String promoterId) {
     return load(from,to,promoterId,false);
@@ -130,74 +129,66 @@ final class AttendanceDayService {
     int expected=target;
     int intervalMinutes=LocationEvidenceService.presenceInterval(profile.get("presence_interval_minutes"));
     long intervalSeconds=intervalMinutes*60L;
-    int verified=0,missing=0,verifiedOvertime=0,unverifiedOvertime=0;
-    Instant first=null,lastVerified=null,lastSample=null;
+    int recorded=0,missing=0,overtime=0;
+    Instant first=null,lastPresent=null,lastSample=null;
     String currentStatus=profile.get("latitude") instanceof Number && profile.get("longitude") instanceof Number ? "NOT_STARTED" : "LOCATION_UNCONFIGURED";
     var timeline=new ArrayList<Map<String,Object>>();
     var outside=new ArrayList<Map<String,Object>>();
+    var regularSlots=new TreeMap<Instant,List<Map<String,Object>>>();
     var overtimeSlots=new TreeMap<Instant,List<Map<String,Object>>>();
     var overtimeTimeline=new ArrayList<Map<String,Object>>();
     for(var sample:samples) {
       Instant at=instant(sample.get("captured_at"));
-      if(at.isBefore(start) || !at.isBefore(end)) {
-        if(details) outside.add(sampleView(sample,zone));
-        if(!at.isAfter(now)) {
-          Instant anchor=at.isBefore(start) ? start : end;
-          long steps=Math.floorDiv(Duration.between(anchor,at).toMillis(),intervalSeconds*1000);
-          Instant slot=anchor.plusSeconds(steps*intervalSeconds);
-          overtimeSlots.computeIfAbsent(slot,ignored -> new ArrayList<>()).add(sample);
-        }
-      }
-      if(!at.isAfter(now)) { lastSample=at; currentStatus=sample.get("status").toString(); }
+      boolean outsideShift=at.isBefore(start) || !at.isBefore(end);
+      if(outsideShift && details) outside.add(sampleView(sample,zone,profile));
+      Instant anchor=at.isBefore(end) ? start : end;
+      long steps=Math.floorDiv(Duration.between(anchor,at).toMillis(),intervalSeconds*1000);
+      Instant slot=anchor.plusSeconds(steps*intervalSeconds);
+      (outsideShift ? overtimeSlots : regularSlots).computeIfAbsent(slot,ignored -> new ArrayList<>()).add(sample);
+      if(!at.isAfter(now)) { lastSample=at; currentStatus=attendanceStatus(sample,profile); }
     }
     for(Instant slotStart=start;slotStart.isBefore(end);slotStart=slotStart.plusSeconds(intervalSeconds)) {
       Instant slotEnd=min(end,slotStart.plusSeconds(intervalSeconds));
-      var fixes=new ArrayList<Map<String,Object>>();
-      Map<String,Object> latest=null;
-      for(var sample:samples) {
-        Instant at=instant(sample.get("captured_at"));
-        if(!at.isBefore(slotStart) && at.isBefore(slotEnd) && !at.isAfter(now)) {
-          latest=sample;
-          if(details) fixes.add(sampleView(sample,zone));
-        }
+      var fixes=regularSlots.get(slotStart);
+      if(fixes==null) {
+        if(!now.isBefore(slotEnd)) missing++;
+        continue;
       }
-      String status=latest==null ? (now.isBefore(slotStart) ? "PENDING" : now.isBefore(slotEnd) ? "AWAITING_SAMPLE" : "MISSING") : latest.get("status").toString();
+      var latest=latestBy(fixes,now);
+      var displayed=latest==null ? fixes.get(fixes.size()-1) : latest;
+      String status=attendanceStatus(displayed,profile);
       int credit=0;
-      if("WITHIN_GEOFENCE".equals(status)) {
-        credit=(int)Math.max(0,Duration.between(slotStart,min(now,slotEnd)).toMinutes());
-        verified+=credit;
+      if(latest!=null && "WITHIN_GEOFENCE".equals(status)) {
+        credit=(int)Duration.between(slotStart,slotEnd).toMinutes();
+        recorded+=credit;
         Instant captured=instant(latest.get("captured_at"));
         if(first==null) first=captured;
-        lastVerified=captured;
+        lastPresent=captured;
       }
-      if("MISSING".equals(status)) missing++;
       if(details) {
-        timeline.add(intervalView(slotStart,slotEnd,status,credit,0,fixes,latest,zone));
+        timeline.add(intervalView(slotStart,slotEnd,status,credit,fixes,displayed,zone,profile));
       }
     }
     for(var entry:overtimeSlots.entrySet()) {
       Instant slotStart=entry.getKey(),slotEnd=slotStart.plusSeconds(intervalSeconds);
       var fixes=entry.getValue();
-      var latest=fixes.get(fixes.size()-1);
-      var creditType=overtimeCredit(latest,profile);
+      var latest=latestBy(fixes,now);
+      var displayed=latest==null ? fixes.get(fixes.size()-1) : latest;
+      String status=attendanceStatus(displayed,profile);
       int credit=0;
-      if(creditType!=OvertimeCredit.NONE) {
-        int firstFix=fixes.size()-1;
-        while(firstFix>0 && overtimeCredit(fixes.get(firstFix-1),profile)==creditType) firstFix--;
+      if(latest!=null && "WITHIN_GEOFENCE".equals(status)) {
+        int firstFix=fixes.indexOf(latest);
+        while(firstFix>0 && "WITHIN_GEOFENCE".equals(attendanceStatus(fixes.get(firstFix-1),profile))) firstFix--;
         credit=overtimeMinutes(instant(fixes.get(firstFix).get("captured_at")),instant(latest.get("captured_at")),
             min(now,slotEnd),reports);
       }
-      int confirmed=creditType==OvertimeCredit.VERIFIED ? credit : 0;
-      int unverified=creditType==OvertimeCredit.UNVERIFIED ? credit : 0;
-      verifiedOvertime+=confirmed;
-      unverifiedOvertime+=unverified;
-      if(details) overtimeTimeline.add(intervalView(slotStart,slotEnd,latest.get("status").toString(),confirmed,
-          unverified,fixes.stream().map(sample -> sampleView(sample,zone)).toList(),latest,zone));
+      overtime+=credit;
+      if(details) overtimeTimeline.add(intervalView(slotStart,slotEnd,status,credit,fixes,displayed,zone,profile));
     }
     long reported=reportedMinutes(reports,start,end,now);
-    String daily=verified>=expected && expected>0 ? "FULL_DAY" : verified*2>=expected && expected>0 ? "HALF_DAY"
-        : verified>0 ? "PARTIAL" : reported>0 ? "REPORTED_UNVERIFIED" : samples.isEmpty()
-        ? (now.isBefore(end) ? "NOT_STARTED" : "NO_VERIFIED_PRESENCE") : "UNVERIFIED";
+    String daily=recorded>=expected && expected>0 ? "FULL_DAY" : recorded*2>=expected && expected>0 ? "HALF_DAY"
+        : recorded>0 ? "PARTIAL" : !reports.isEmpty() ? "PUNCH_RECORDED" : samples.isEmpty()
+        ? (now.isBefore(end) ? "NOT_STARTED" : "NO_RECORDED_PRESENCE") : "GPS_RECORDED";
     if(lastSample!=null && now.isBefore(end) && !now.isBefore(start) && now.isAfter(lastSample.plusSeconds(intervalSeconds+300))) currentStatus="LOCATION_STALE";
     var result=new LinkedHashMap<String,Object>();
     result.put("id",key.promoter()+"/"+key.date());result.put("promoterId",key.promoter());
@@ -206,13 +197,17 @@ final class AttendanceDayService {
     result.put("location",profile.get("location"));result.put("locationId",profile.get("location_id"));
     result.put("shiftStart",start.toString());result.put("shiftEnd",end.toString());
     result.put("status",daily);result.put("dailyStatus",daily);result.put("presenceStatus",currentStatus);
-    result.put("expectedMinutes",expected);result.put("scheduledMinutes",scheduled);result.put("verifiedMinutes",verified);result.put("verifiedSeconds",verified*60);
-    result.put("overtimeMinutes",verifiedOvertime+unverifiedOvertime);
-    result.put("unverifiedOvertimeMinutes",unverifiedOvertime);
-    result.put("reportedMinutes",reported);result.put("achievementPercent",expected==0 ? 0d : Math.min(100d,verified*100d/expected));
+    result.put("expectedMinutes",expected);result.put("scheduledMinutes",scheduled);result.put("recordedMinutes",recorded);
+    result.put("workMinutes",workMinutes(samples,reports,now));
+    // Older mobile builds still read the original attendance total fields.
+    result.put("verifiedMinutes",recorded);result.put("verifiedSeconds",recorded*60);
+    result.put("overtimeMinutes",overtime);result.put("unverifiedOvertimeMinutes",0);
+    result.put("reportedMinutes",reported);result.put("achievementPercent",expected==0 ? 0d : Math.min(100d,recorded*100d/expected));
     result.put("presenceIntervalMinutes",intervalMinutes);
-    result.put("firstArrival",first==null ? "" : first.toString());result.put("lastDeparture",lastVerified==null ? "" : lastVerified.toString());
+    result.put("firstArrival",first==null ? "" : first.toString());result.put("lastDeparture",lastPresent==null ? "" : lastPresent.toString());
     result.put("lastSampleAt",lastSample==null ? "" : lastSample.toString());
+    result.put("lastPunchOutAt",reports.stream().map(r -> r.get("checked_out_at")).filter(Objects::nonNull)
+        .map(AttendanceDayService::instant).max(Comparator.naturalOrder()).map(Instant::toString).orElse(null));
     result.put("sampleCount",samples.size());result.put("missingIntervals",missing);
     result.put("generatedAt",now.toString());result.put("shiftEnded",!now.isBefore(end));
     if(details) {
@@ -228,29 +223,34 @@ final class AttendanceDayService {
     return result;
   }
 
-  private Map<String,Object> intervalView(Instant from,Instant to,String status,int credit,int unverified,
-      List<Map<String,Object>> fixes,Map<String,Object> latest,ZoneId zone) {
+  private Map<String,Object> intervalView(Instant from,Instant to,String status,int credit,
+      List<Map<String,Object>> fixes,Map<String,Object> latest,ZoneId zone,Map<String,Object> profile) {
     var slot=new LinkedHashMap<String,Object>();
     slot.put("from",from.toString());slot.put("to",to.toString());slot.put("status",status);
-    slot.put("creditedMinutes",credit);slot.put("unverifiedMinutes",unverified);slot.put("samples",fixes);
-    slot.put("latest",latest==null ? null : sampleView(latest,zone));
+    slot.put("creditedMinutes",credit);slot.put("unverifiedMinutes",0);
+    slot.put("samples",fixes.stream().map(fix -> sampleView(fix,zone,profile)).toList());
+    slot.put("latest",sampleView(latest,zone,profile));
     return slot;
   }
 
-  private OvertimeCredit overtimeCredit(Map<String,Object> fix,Map<String,Object> profile) {
-    if(!Objects.equals(fix.get("location_id"),profile.get("location_id")) || Boolean.TRUE.equals(fix.get("mock_location")))
-      return OvertimeCredit.NONE;
-    return switch(fix.get("status").toString()) {
-      case "WITHIN_GEOFENCE" -> OvertimeCredit.VERIFIED;
-      case "IMPORTED_UNVERIFIED" -> OvertimeCredit.UNVERIFIED;
-      case LocationEvidenceService.DEVICE_KIOSK_REPORTED, "OUTSIDE_SHIFT" ->
-          fix.get("distance_meters") instanceof Number distance &&
-          fix.get("accuracy_meters") instanceof Number accuracy &&
-          profile.get("geofence_radius_meters") instanceof Number radius &&
-          distance.doubleValue() <= radius.doubleValue() && accuracy.doubleValue() <= radius.doubleValue()
-              ? OvertimeCredit.UNVERIFIED : OvertimeCredit.NONE;
-      default -> OvertimeCredit.NONE;
-    };
+  private static Map<String,Object> latestBy(List<Map<String,Object>> fixes,Instant now) {
+    for(int i=fixes.size()-1;i>=0;i--) {
+      if(!instant(fixes.get(i).get("captured_at")).isAfter(now)) return fixes.get(i);
+    }
+    return null;
+  }
+
+  private String attendanceStatus(Map<String,Object> fix,Map<String,Object> profile) {
+    if(Boolean.TRUE.equals(fix.get("mock_location"))) return "MOCK_LOCATION";
+    if(!Objects.equals(fix.get("location_id"),profile.get("location_id"))) return "LOCATION_ASSIGNMENT_CHANGED";
+    String status=fix.get("status").toString();
+    if("IMPORTED_UNVERIFIED".equals(status)) return "WITHIN_GEOFENCE";
+    if(("LOW_ACCURACY".equals(status) || "OUTSIDE_SHIFT".equals(status)) &&
+        fix.get("distance_meters") instanceof Number distance &&
+        profile.get("geofence_radius_meters") instanceof Number radius) {
+      return distance.doubleValue() <= radius.doubleValue() ? "WITHIN_GEOFENCE" : "OUTSIDE_GEOFENCE";
+    }
+    return "LOW_ACCURACY".equals(status) ? "GPS_RECORDED" : status;
   }
 
   private int overtimeMinutes(Instant firstFix,Instant lastFix,Instant end,List<Map<String,Object>> reports) {
@@ -264,6 +264,42 @@ final class AttendanceDayService {
       minutes=Math.max(minutes,(int)Duration.between(max(firstFix,in),min(end,out)).toMinutes());
     }
     return minutes;
+  }
+
+  private Long workMinutes(List<Map<String,Object>> samples,List<Map<String,Object>> reports,Instant now) {
+    var sessions=new TreeMap<Instant,Instant>();
+    for(var report:reports) {
+      Instant in=instant(report.get("checked_in_at"));
+      Instant out=report.get("checked_out_at")==null ? in.plus(PUNCH_LIMIT) : instant(report.get("checked_out_at"));
+      sessions.merge(in,min(out,in.plus(PUNCH_LIMIT)),AttendanceDayService::min);
+    }
+    for(var sample:samples) {
+      if(sample.get("punched_at")!=null && !instant(sample.get("captured_at")).isAfter(now)) {
+        Instant in=instant(sample.get("punched_at"));
+        sessions.putIfAbsent(in,in.plus(PUNCH_LIMIT));
+      }
+    }
+    var lastFixByPunch=new TreeMap<Instant,Instant>();
+    for(var sample:samples) {
+      Instant at=instant(sample.get("captured_at"));
+      if(at.isAfter(now)) continue;
+      Instant in=sample.get("punched_at")==null ? sessions.floorKey(at) : instant(sample.get("punched_at"));
+      if(in==null || at.isBefore(in) || at.isAfter(sessions.get(in))) continue;
+      lastFixByPunch.merge(in,at,AttendanceDayService::max);
+    }
+    if(lastFixByPunch.isEmpty()) return null;
+    // Merge overlapping ranges and leave gaps between separate punches out of the total.
+    long seconds=0;
+    Instant coveredUntil=null;
+    for(var range:lastFixByPunch.entrySet()) {
+      Instant from=coveredUntil==null ? range.getKey() : max(coveredUntil,range.getKey());
+      Instant to=range.getValue();
+      if(!to.isBefore(from)) {
+        seconds+=Duration.between(from,to).toSeconds();
+        coveredUntil=to;
+      }
+    }
+    return seconds/60;
   }
 
   private long reportedMinutes(List<Map<String,Object>> reports,Instant start,Instant end,Instant now) {
@@ -283,15 +319,16 @@ final class AttendanceDayService {
     return (seconds+(a==null ? 0 : Duration.between(a,b).toSeconds()))/60;
   }
 
-  private Map<String,Object> sampleView(Map<String,Object> sample,ZoneId zone) {
+  private Map<String,Object> sampleView(Map<String,Object> sample,ZoneId zone,Map<String,Object> profile) {
     var result=new LinkedHashMap<String,Object>();
     result.put("eventId",sample.get("event_id"));
     result.put("capturedAt",instant(sample.get("captured_at")).toString());
     result.put("capturedLocal",instant(sample.get("captured_at")).atZone(zone).toLocalDateTime().toString());
     for(var pair:Map.of("latitude","latitude","longitude","longitude","accuracyMeters","accuracy_meters",
-        "distanceMeters","distance_meters","status","status","source","source","mockLocation","mock_location",
+        "distanceMeters","distance_meters","source","source","mockLocation","mock_location",
         "deviceId","device_id","sequence","sequence_number","location","location_name").entrySet())
       result.put(pair.getKey(),sample.get(pair.getValue()));
+    result.put("status",attendanceStatus(sample,profile));
     result.put("receivedAt",sample.get("received_at")==null ? null : instant(sample.get("received_at")).toString());
     return result;
   }

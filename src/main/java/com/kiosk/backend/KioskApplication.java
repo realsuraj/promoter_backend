@@ -206,6 +206,27 @@ class ApiController {
   Map<String,String> requestKioskCoordinates(HttpServletRequest request,@RequestBody PromoterCoordinateRequests.Submission submission) {
     return coordinateRequests.submit(require(request,"PROMOTER"),submission);
   }
+
+  record ProfileEdit(String fullName,String mobile,String email) {}
+
+  @Transactional @PatchMapping("/promoter/profile")
+  Map<String,Object> editOwnProfile(HttpServletRequest request,@RequestBody ProfileEdit edit) {
+    var actor=require(request,"PROMOTER");
+    String name=Objects.toString(edit.fullName(),"").trim();
+    String mobile=Objects.toString(edit.mobile(),"").trim();
+    String email=Objects.toString(edit.email(),"").trim();
+    if(name.isBlank() || name.length()>160) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter a full name of up to 160 characters.");
+    if(mobile.length()>40) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter a mobile number of up to 40 characters.");
+    if(email.length()>160 || (!email.isEmpty() && !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter a valid email address.");
+    String promoterId=actor.promoterId();
+    one("SELECT id FROM promoters WHERE id=? FOR UPDATE",promoterId);
+    var before=one(PROMOTER_FIELDS+" WHERE id=?",promoterId);
+    db.update("UPDATE promoters SET name=?,mobile=?,email=? WHERE id=?",name,mobile.isEmpty()?null:mobile,email.isEmpty()?null:email,promoterId);
+    db.update("UPDATE app_users SET display_name=? WHERE promoter_id=? AND role='PROMOTER'",name,promoterId);
+    auditPromoter(actor,UPDATE,before,one(PROMOTER_FIELDS+" WHERE id=?",promoterId));
+    return profile(request);
+  }
   @GetMapping("/promoter/dashboard") Map<String,Object> dashboard(HttpServletRequest r){Principal p=require(r,"PROMOTER");var result=one("SELECT COALESCE(SUM(s.total_amount),0) AS revenue, COALESCE(SUM((SELECT COALESCE(SUM(quantity),0) FROM sale_items i WHERE i.sale_id=s.id)),0) AS units FROM sales s JOIN promoters p ON p.id=s.promoter_id WHERE s.promoter_id=? AND s.status='CONFIRMED' AND s.deleted_at IS NULL AND CAST((s.created_at AT TIME ZONE 'UTC' AT TIME ZONE p.shift_timezone) AS DATE)=CAST((CURRENT_TIMESTAMP AT TIME ZONE p.shift_timezone) AS DATE)",p.promoterId());return Map.of("todayRevenue",result.get("revenue"),"unitsSold",result.get("units"));}
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   @GetMapping("/promoter/sales") List<Map<String,Object>> promoterSales(HttpServletRequest r){return saleRecords(require(r,"PROMOTER").promoterId());}
@@ -242,7 +263,28 @@ class ApiController {
   @GetMapping("/promoter/targets") List<Map<String,Object>> targets(HttpServletRequest r){require(r,"PROMOTER");LocalDate now=LocalDate.now();return List.of(Map.of("targetType","SALES_REVENUE","scopeType","PROMOTER","periodType","MONTHLY","periodStart",now.withDayOfMonth(1).toString(),"periodEnd",now.withDayOfMonth(now.lengthOfMonth()).toString(),"targetValue",50000,"actualValue",0,"achievementPercent",0));}
   @Transactional
   @PostMapping("/promoter/location-events/batch") List<Map<String,Object>> events(HttpServletRequest r,@RequestBody Map<String,List<Map<String,Object>>> body){Principal p=require(r,"PROMOTER");List<Map<String,Object>> events=body.getOrDefault("events",List.of());if(events.size()>100)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A location batch may contain at most 100 samples.");return events.stream().map(event->locationEvidence.record(p.promoterId(),event)).toList();}
+
+  @PostMapping("/promoter/location-events/punch-times") Map<String,Integer> savePunchTimes(
+      HttpServletRequest request,@RequestBody Map<String,List<Map<String,Object>>> body) {
+    var promoter=require(request,"PROMOTER");
+    var events=body.getOrDefault("events",List.of());
+    if(events.size()>100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A batch may contain at most 100 punch times.");
+    int updated=0;
+    for(var event:events) if(locationEvidence.savePunchTime(promoter.promoterId(),event)) updated++;
+    return Map.of("updated",updated);
+  }
   @PostMapping("/promoter/location-status") Map<String,Object> locationStatus(HttpServletRequest r,@RequestBody Map<String,String>b){require(r,"PROMOTER");return Map.of("status",b.getOrDefault("status","UNKNOWN"));}
+
+  @PostMapping("/promoter/punch-outs") List<String> savePunchOuts(
+      HttpServletRequest request,@RequestBody Map<String,List<Map<String,String>>> body) {
+    var promoter=require(request,"PROMOTER");
+    var punches=body.getOrDefault("punches",List.of());
+    if (punches.size()>100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A batch may contain at most 100 punch-outs.");
+    var service=new PromoterPunchOuts(db);
+    var saved=new ArrayList<String>();
+    for (var punch:punches) if (service.save(promoter.promoterId(),punch)) saved.add(punch.get("presenceId"));
+    return saved;
+  }
 
   private Map<String,Object> adminProduct(String id) { return adminProducts(id).get(0); }
 

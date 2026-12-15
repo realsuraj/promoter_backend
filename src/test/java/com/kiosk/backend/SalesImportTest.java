@@ -183,7 +183,7 @@ class SalesImportTest {
     var request = new MockHttpServletRequest();
     request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
     var records = new ApiController(database, null, null, new LocationEvidenceService(database), mock(AuditEvents.class)).adminPresence(request,java.time.LocalDate.of(2026,12,11),java.time.LocalDate.of(2026,12,11),"promoter");
-    assertEquals("REPORTED_UNVERIFIED", records.get(0).get("status"));
+    assertEquals("PUNCH_RECORDED", records.get(0).get("status"));
     assertEquals(0, records.get(0).get("verifiedMinutes"));
     assertEquals(60L, records.get(0).get("reportedMinutes"));
   }

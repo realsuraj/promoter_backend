@@ -28,7 +28,8 @@ final class TestDatabaseSchema {
         .replace("  CHECK", "  CONSTRAINT attendance_days_presence_interval_minutes_check CHECK");
     new ResourceDatabasePopulator(new ByteArrayResource(intervalMigration.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V8__one_minute_presence_sampling.sql"),
-        new ClassPathResource("db/migration/V9__delete_attendance_evidence.sql")).execute(source);
+        new ClassPathResource("db/migration/V9__delete_attendance_evidence.sql"),
+        new ClassPathResource("db/migration/V17__location_event_punch_time.sql")).execute(source);
   }
 
   static void populateBeforeSuperAdmin(DataSource source) throws IOException {

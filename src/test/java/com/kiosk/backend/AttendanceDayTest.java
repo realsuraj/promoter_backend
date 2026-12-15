@@ -83,7 +83,7 @@ class AttendanceDayTest {
     sample("p","2026-12-11T09:05:15Z",19.076,5,false,2);
     var result=at("2026-12-11T09:17:00Z").detail("p",day);
     assertEquals(5,result.get("presenceIntervalMinutes"));
-    assertEquals(96,((List<?>)result.get("intervals")).size());
+    assertEquals(2,((List<?>)result.get("intervals")).size());
     assertEquals(10,result.get("verifiedMinutes"));
     assertEquals(1,result.get("missingIntervals"));
     assertEquals("LOCATION_STALE",result.get("presenceStatus"));
@@ -148,13 +148,13 @@ class AttendanceDayTest {
     assertEquals(List.of(),updated.get("presenceReports"));
   }
 
-  @Test void halfDayUsesTargetAndRejectedFixesNeverAddAttendance() {
+  @Test void gpsAccuracyDoesNotBlockInRangeFixes() {
     ticks(16);
     sample("p","2026-12-11T13:00:00Z",20,5,false,20);
     sample("p","2026-12-11T13:15:00Z",19.076,500,false,21);
     sample("p","2026-12-11T13:30:00Z",19.076,5,true,22);
     var result=at("2026-12-11T18:00:00Z").detail("p",day);
-    assertEquals("HALF_DAY",result.get("dailyStatus"));assertEquals(240,result.get("verifiedMinutes"));
+    assertEquals("HALF_DAY",result.get("dailyStatus"));assertEquals(255,result.get("recordedMinutes"));
     assertEquals(13,result.get("missingIntervals"));
   }
 
@@ -165,9 +165,9 @@ class AttendanceDayTest {
     assertEquals("PARTIAL",result.get("dailyStatus"));assertEquals(105,result.get("verifiedMinutes"));
   }
 
-  @Test void currentIntervalDoesNotCreditFutureMinutesAndFreshOutFixIsNotStale() {
+  @Test void savedFixCreditsCurrentIntervalImmediatelyAndFreshOutFixIsNotStale() {
     ticks(1);
-    assertEquals(7,at("2026-12-11T09:07:00Z").today("p").get("verifiedMinutes"));
+    assertEquals(15,at("2026-12-11T09:00:00Z").today("p").get("recordedMinutes"));
     assertEquals("LOCATION_STALE",at("2026-12-11T09:25:00Z").today("p").get("presenceStatus"));
     sample("p","2026-12-11T09:20:00Z",20,5,false,2);
     assertEquals("OUTSIDE_GEOFENCE",at("2026-12-11T09:25:00Z").today("p").get("presenceStatus"));
@@ -211,14 +211,14 @@ class AttendanceDayTest {
     var result=at("2026-12-11T19:00:00Z").detail("p",day);
     assertEquals(15,result.get("verifiedMinutes"));
     assertEquals(15,result.get("overtimeMinutes"));
-    assertEquals(4,result.get("unverifiedOvertimeMinutes"));
+    assertEquals(0,result.get("unverifiedOvertimeMinutes"));
     var slots=(List<Map<String,Object>>)result.get("overtimeIntervals");
     assertEquals(3,slots.size());
     assertEquals("2026-12-11T17:00:00Z",slots.get(0).get("from"));
     assertEquals(11,slots.get(0).get("creditedMinutes"));
     assertEquals(2,((List<?>)slots.get(0).get("samples")).size());
     assertEquals(0,slots.get(1).get("creditedMinutes"));
-    assertEquals(4,slots.get(2).get("unverifiedMinutes"));
+    assertEquals(4,slots.get(2).get("creditedMinutes"));
   }
 
   @Test void overtimeAfterMidnightStaysOnThePunchedWorkDate() {
@@ -258,7 +258,7 @@ class AttendanceDayTest {
     db.update("INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id) VALUES('r2','s2','access','p','kiosk','Original kiosk',TIMESTAMP '2026-12-11 09:30:00',TIMESTAMP '2026-12-11 10:30:00','p/2026-12-11')");
     var result=at("2026-12-11T18:00:00Z").detail("p",day);
     assertEquals(90L,result.get("reportedMinutes"));assertEquals(0,result.get("verifiedMinutes"));
-    assertEquals("REPORTED_UNVERIFIED",result.get("dailyStatus"));
+    assertEquals("PUNCH_RECORDED",result.get("dailyStatus"));
   }
 
   @Test void emptyWorkDatesAreExcludedFromAttendanceHistoryAndAdminViews() {
@@ -270,7 +270,7 @@ class AttendanceDayTest {
     var missing=assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> service.detail("p",day));
     assertEquals(org.springframework.http.HttpStatus.NOT_FOUND,missing.getStatusCode());
     var result=service.today("p");
-    assertEquals("NO_VERIFIED_PRESENCE",result.get("dailyStatus"));assertEquals(32,result.get("missingIntervals"));
+    assertEquals("NO_RECORDED_PRESENCE",result.get("dailyStatus"));assertEquals(32,result.get("missingIntervals"));
     assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> service.days(day.minusDays(93),day,null));
   }
 
@@ -285,12 +285,12 @@ class AttendanceDayTest {
     assertEquals(0,detail.get("verifiedMinutes"));assertEquals(0L,detail.get("reportedMinutes"));
   }
 
-  @Test void untrustedImportsAndConflictingEventOwnersCannotVerifyAttendance() {
+  @Test void savedImportsCountAndConflictingEventOwnersAreRejected() {
     var event=new HashMap<String,Object>(Map.of("eventId","fixed-event","deviceId","phone","sequence",1,
         "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-11T09:00:00Z","source","OFFLINE_IMPORT"));
     event.put("trustedAccess",false);
     evidence.record("p",event);
-    assertEquals(0,at("2026-12-11T18:00:00Z").detail("p",day).get("verifiedMinutes"));
+    assertEquals(15,at("2026-12-11T18:00:00Z").detail("p",day).get("recordedMinutes"));
     db.update("INSERT INTO promoters(id,employee_code,name) VALUES('other','OTHER','Other')");
     assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> evidence.record("other",event));
   }

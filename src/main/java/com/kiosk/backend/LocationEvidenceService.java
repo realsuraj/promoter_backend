@@ -30,6 +30,7 @@ class LocationEvidenceService {
     var existing = database.queryForList("SELECT promoter_id,status FROM location_events WHERE event_id=?", eventId);
     if (!existing.isEmpty()) {
       if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw invalid("Event ID belongs to another promoter.");
+      if (event.get("punchedAt") != null) savePunchTime(promoterId,event);
       boolean enriched = applyDeviceKiosk(promoterId,eventId,event.get("targetLocation"));
       return Map.of("eventId",eventId,"status",enriched ? DEVICE_KIOSK_REPORTED : existing.get(0).get("status"));
     }
@@ -69,28 +70,45 @@ class LocationEvidenceService {
     }
     else {
       distance = distanceMeters(kioskLat.doubleValue(), kioskLon.doubleValue(), latitude, longitude);
-      if (accuracy > ((Number) promoter.get("radius")).doubleValue()) status = "LOW_ACCURACY";
-      else if (distance > ((Number) promoter.get("radius")).doubleValue()) status = "OUTSIDE_GEOFENCE";
+      if (distance > ((Number) promoter.get("radius")).doubleValue()) status = "OUTSIDE_GEOFENCE";
       else status = "WITHIN_GEOFENCE";
     }
-    if (Boolean.FALSE.equals(event.get("trustedAccess")) && "WITHIN_GEOFENCE".equals(status)) status = "IMPORTED_UNVERIFIED";
-    Instant workDayAt = capturedInstant;
-    if (event.get("punchedAt") != null) {
-      workDayAt = timestamp(event.get("punchedAt")).toInstant(ZoneOffset.UTC);
-      if (workDayAt.isAfter(capturedInstant) || !capturedInstant.isBefore(workDayAt.plus(Duration.ofHours(24))))
-        throw invalid("GPS sample is outside its punch session.");
-    }
+    LocalDateTime punchedAt = event.get("punchedAt") == null ? null : validatedPunchTime(event.get("punchedAt"),capturedAt);
+    Instant workDayAt = punchedAt == null ? capturedInstant : punchedAt.toInstant(ZoneOffset.UTC);
     String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,workDayAt,promoter);
     if(issued!=null && event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
       throw invalid("GPS event does not match its attendance day.");
     try {
-      int inserted=database.update("INSERT INTO location_events(event_id,promoter_id,captured_at,status,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,distance_meters,location_id,location_name,shift_starts_at,shift_ends_at,shift_timezone,target_minutes,attendance_day_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-          eventId, promoterId, capturedAt, status, latitude, longitude, accuracy, source, mocked, deviceId, sequence, distance,promoter.get("location_id"),promoter.get("location"),time(promoter.get("shiftStart")),time(promoter.get("shiftEnd")),zone(promoter.get("timezone")).getId(),promoter.containsKey("target_minutes") ? ((Number)promoter.get("target_minutes")).intValue() : ((Number)promoter.get("target_hours")).intValue()*60,attendanceDay);
+      int inserted=database.update("INSERT INTO location_events(event_id,promoter_id,captured_at,status,latitude,longitude,accuracy_meters,source,mock_location,device_id,sequence_number,distance_meters,location_id,location_name,shift_starts_at,shift_ends_at,shift_timezone,target_minutes,attendance_day_id,punched_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+          eventId, promoterId, capturedAt, status, latitude, longitude, accuracy, source, mocked, deviceId, sequence, distance,promoter.get("location_id"),promoter.get("location"),time(promoter.get("shiftStart")),time(promoter.get("shiftEnd")),zone(promoter.get("timezone")).getId(),promoter.containsKey("target_minutes") ? ((Number)promoter.get("target_minutes")).intValue() : ((Number)promoter.get("target_hours")).intValue()*60,attendanceDay,punchedAt);
       if(inserted==0) return Map.of("eventId",eventId,"status","DUPLICATE_SEQUENCE");
     } catch (DuplicateKeyException duplicate) {
       return Map.of("eventId", eventId, "status", "DUPLICATE_SEQUENCE");
     }
     return Map.of("eventId",eventId,"status",status,"attendanceDayId",attendanceDay);
+  }
+
+  boolean savePunchTime(String promoterId,Map<String,?> event) {
+    String eventId=required(event.get("eventId"),"event ID",36);
+    String device=required(event.get("deviceId"),"device ID",120);
+    long sequence=integer(event.get("sequence"),"sequence");
+    var matches=database.queryForList("""
+        SELECT captured_at FROM location_events WHERE event_id=? AND promoter_id=?
+        AND device_id=? AND sequence_number=? AND punched_at IS NULL AND deleted_at IS NULL
+        """,eventId,promoterId,device,sequence);
+    if(matches.isEmpty()) return false;
+    var punchedAt=validatedPunchTime(event.get("punchedAt"),timestampValue(matches.get(0).get("captured_at")));
+    return database.update("""
+        UPDATE location_events SET punched_at=? WHERE event_id=? AND promoter_id=?
+        AND device_id=? AND sequence_number=? AND punched_at IS NULL AND deleted_at IS NULL
+        """,punchedAt,eventId,promoterId,device,sequence)==1;
+  }
+
+  private static LocalDateTime validatedPunchTime(Object raw,LocalDateTime capturedAt) {
+    var punchedAt=timestamp(raw);
+    if(punchedAt.isAfter(capturedAt) || !capturedAt.isBefore(punchedAt.plusHours(24)))
+      throw invalid("GPS sample is outside its punch session.");
+    return punchedAt;
   }
 
   boolean applyDeviceKiosk(String promoterId,String eventId,Object target) {

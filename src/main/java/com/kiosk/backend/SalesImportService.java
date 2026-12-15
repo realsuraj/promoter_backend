@@ -196,9 +196,15 @@ class SalesImportService {
           locationSamplesRestored++;
           changes.add(Map.of("type","GPS fix restored","recordId",eventId,"attendanceDayId",attendanceDay,"promoterId",promoterId));
         }
+        boolean punchUpdated = metadata.hasNonNull("punchedAt") && locationEvidence.savePunchTime(promoterId, Map.of(
+            "eventId",eventId,"deviceId",required(row.get("device_id"),"location device ID",120),
+            "sequence",required(row.get("sequence_number"),"location sequence",30),"punchedAt",metadata.get("punchedAt").asText()));
         if (locationEvidence.applyDeviceKiosk(promoterId,eventId,deviceTarget)) {
           locationSamplesUpdated++;
           changes.add(Map.of("type","Device kiosk matched to GPS fix","recordId",eventId,"promoterId",promoterId));
+        } else if (punchUpdated) {
+          locationSamplesUpdated++;
+          changes.add(Map.of("type","Punch time linked to GPS fix","recordId",eventId,"promoterId",promoterId));
         } else if (!restored) {
           locationSamplesSkipped++;
         }
