@@ -7,10 +7,10 @@ The workflow belongs to `realsuraj/promoter_backend`. Open a feature or fix bran
 Use the **publish_only** option to verify a release build and publish its image while production setup is pending.
 
 - In GitHub, set `SERVER_HOST`, `SERVER_USER`, and optionally `SERVER_PORT` as repository variables. Put `SERVER_SSH_KEY` and `SERVER_KNOWN_HOSTS` in the `production` environment. Restrict that environment to `main` and configure reviewers if your plan supports approvals. Use a dedicated deployment key and an independently verified known-hosts entry.
-- Provision `/opt/resolvepro/backend` for the deployment account on the Ubuntu server. The account needs Docker access and pull access to `ghcr.io/realsuraj/promoter_backend`. Create the shared `resolvepro-kiosk-edge` Docker network and the external `kiosk-backend-state` volume if they do not exist. Prepare the image and backup directories for UID `10001`.
+- Keep `/opt/resolvepro/backend` under root ownership and install `compose.yaml` and `backup.sh` there. Install `apply-release.sh` as the root-owned executable `/usr/local/sbin/resolvepro-backend-release`. Give the deployment account a forced SSH command for `sudo -n /usr/local/sbin/resolvepro-backend-release`, with a sudo rule limited to that command with no arguments. GitHub supplies a short-lived token to pull the approved backend digest. Create the shared `resolvepro-kiosk-edge` Docker network and external `kiosk-backend-state` volume, and prepare the image and backup directories for UID `10001`.
 - Select an existing PostgreSQL 16 database and provision a dedicated `kiosk_management` schema owned by a Kiosk-specific login role. Limit its grants to that schema and allow the Docker host connection for that user and database. The backend and backup worker use this schema. No PostgreSQL container is defined in the production Compose file.
 
-Put the following in `/opt/resolvepro/backend/runtime.env`, with read access limited to the deployment account. Set the optional admin credentials only when bootstrapping an empty Kiosk schema.
+Put the following in `/opt/resolvepro/backend/runtime.env`, with read access limited to root. Set the optional admin credentials only when bootstrapping an empty Kiosk schema. Apply changes to the server’s root-owned Compose and backup files through an administrator before releasing application code that depends on them.
 
 ```dotenv
 KIOSK_DB_NAME=existing_database_name

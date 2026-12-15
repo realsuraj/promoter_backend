@@ -76,6 +76,8 @@ jobs:
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      packages: read
     environment:
       name: production
       url: https://resolvepro.in
@@ -83,9 +85,6 @@ jobs:
       group: resolvepro-backend-production
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
       - name: Deploy the published image over SSH
         env:
           IMAGE: ${{ needs.publish.outputs.image }}
@@ -94,6 +93,7 @@ jobs:
           SERVER_PORT: ${{ vars.SERVER_PORT || '22' }}
           SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
           KNOWN_HOSTS: ${{ secrets.SERVER_KNOWN_HOSTS }}
+          REGISTRY_READ_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           [[ "$SERVER_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ && "$SERVER_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]
@@ -101,13 +101,8 @@ jobs:
           umask 077
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          printf '%s\n' "$SSH_KEY" > "$work/key"
-          printf '%s\n' "$KNOWN_HOSTS" > "$work/known_hosts"
-          target="$SERVER_USER@$SERVER_HOST"
-          root=/opt/resolvepro/backend
-          sequence="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          bundle="$root/.incoming-$sequence.tgz"
+          printf '%s\n' "$SSH_KEY" | tr -d '\r' > "$work/key"
+          printf '%s\n' "$KNOWN_HOSTS" | tr -d '\r' > "$work/known_hosts"
           opts=(-i "$work/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$work/known_hosts" -o ConnectTimeout=15)
-          tar -czf "$work/release.tgz" -C deploy compose.yaml backup.sh
-          scp -P "$SERVER_PORT" "${opts[@]}" "$work/release.tgz" "$target:$bundle"
-          ssh -p "$SERVER_PORT" "${opts[@]}" "$target" bash -s -- "$root" "$IMAGE" "$sequence" < deploy/apply-release.sh
+          printf '%s\n' "$IMAGE" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$GITHUB_ACTOR" "$REGISTRY_READ_TOKEN" | \
+            ssh -T -p "$SERVER_PORT" "${opts[@]}" "$SERVER_USER@$SERVER_HOST"

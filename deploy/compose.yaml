@@ -47,6 +47,7 @@ services:
     logging:
       driver: local
     entrypoint: [/bin/sh, /opt/kiosk/backup.sh]
+    networks: [edge]
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     environment:
