@@ -25,9 +25,14 @@ class BackOfficeInventoryController {
     this.audit = audit;
   }
 
-  record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes) {}
+  record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes, BigDecimal looseMinis, BigDecimal expectedLooseMinis) {}
   record BoxSize(BigDecimal unitsPerBox, BigDecimal expectedUnitsPerBox) {}
   record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox) {}
+
+  private record Stock(int boxes, int looseMinis) {
+    boolean empty() { return boxes == 0 && looseMinis == 0; }
+    Map<String, Integer> auditFields() { return Map.of("boxes", boxes, "looseMinis", looseMinis); }
+  }
 
   @GetMapping
   @Transactional(readOnly = true)
@@ -35,7 +40,8 @@ class BackOfficeInventoryController {
     requireAdmin(request);
     return Map.of(
         "stocks", db.queryForList("""
-            SELECT location_id AS "locationId",product_id AS "productId",boxes FROM back_office_location_stock
+            SELECT location_id AS "locationId",product_id AS "productId",boxes,loose_minis AS "looseMinis"
+            FROM back_office_location_stock
             """),
         "unassignedBoxes", db.queryForObject("SELECT COALESCE(SUM(boxes),0) FROM back_office_stock", Long.class));
   }
@@ -64,15 +70,24 @@ class BackOfficeInventoryController {
     int boxes = quantity(body.boxes(), 0, "Box stock");
     int expected = quantity(body.expectedBoxes(), 0, "Previous box stock");
     var product = lockProduct(productId);
-    boxSize(product);
+    boolean countMinis = body.looseMinis() != null || body.expectedLooseMinis() != null;
+    if (countMinis && !"CHILD".equals(product.get("product_role"))) {
+      throw conflict("Loose minis can only be counted for child products.");
+    }
+    if (!countMinis || boxes > 0) boxSize(product);
     String location = lockLocation(locationId);
     ProductPricingService.requireAvailableAt(db, productId, locationId);
-    int before = boxStock(locationId, productId);
-    if (before != expected && before != boxes) throw conflict("Box stock changed. Refresh inventory and try again.");
-    if (boxes == before) return;
-    writeBoxStock(locationId, productId, before, boxes);
+    Stock before = stock(locationId, productId);
+    int minis = countMinis ? quantity(body.looseMinis(), 0, "Loose minis") : before.looseMinis();
+    int expectedMinis = countMinis ? quantity(body.expectedLooseMinis(), 0, "Previous loose minis") : before.looseMinis();
+    Stock after = new Stock(boxes, minis);
+    if (after.equals(before)) return;
+    if (before.boxes() != expected || before.looseMinis() != expectedMinis) {
+      throw conflict("Stock changed. Refresh inventory and try again.");
+    }
+    writeStock(locationId, productId, before, after);
     audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
-        Map.of("boxes", before), Map.of("boxes", boxes), Map.of("location", location));
+        before.auditFields(), after.auditFields(), Map.of("location", location));
   }
 
   @PostMapping("/transfers")
@@ -103,8 +118,8 @@ class BackOfficeInventoryController {
     int units = (int) total;
     String location = lockLocation(body.locationId());
     ProductPricingService.requireAvailableAt(db, body.productId(), body.locationId());
-    int before = boxStock(body.locationId(), body.productId());
-    if (boxes > before) throw conflict("There are not enough back-office boxes at this location.");
+    Stock before = stock(body.locationId(), body.productId());
+    if (boxes > before.boxes()) throw conflict("There are not enough back-office boxes at this location.");
 
     db.update("""
         INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING
@@ -112,8 +127,8 @@ class BackOfficeInventoryController {
     int kioskBefore = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
         Integer.class, body.productId(), body.locationId());
     if (kioskBefore > Integer.MAX_VALUE - units) throw conflict("The transfer would exceed the kiosk stock limit.");
-    int remaining = before - boxes;
-    writeBoxStock(body.locationId(), body.productId(), before, remaining);
+    int remaining = before.boxes() - boxes;
+    writeStock(body.locationId(), body.productId(), before, new Stock(remaining, before.looseMinis()));
     db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
         kioskBefore + units, body.productId(), body.locationId());
     int recorded = db.update("""
@@ -122,27 +137,30 @@ class BackOfficeInventoryController {
         """, body.requestId(), body.locationId(), body.productId(), boxes, units);
     if (recorded != 1) throw conflict("This transfer request ID has already been used.");
     audit.change(actor, UPDATE, INVENTORY, body.productId(), (String) product.get("name"),
-        Map.of("boxes", before, "kioskStock", kioskBefore), Map.of("boxes", remaining, "kioskStock", kioskBefore + units),
+        Map.of("boxes", before.boxes(), "kioskStock", kioskBefore), Map.of("boxes", remaining, "kioskStock", kioskBefore + units),
         Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "unitsSent", units));
     return Map.of("unitsMoved", units);
   }
 
   private Map<String, Object> lockProduct(String id) {
-    return row("SELECT name,status,units_per_box FROM products WHERE id=? FOR UPDATE", id, "Product");
+    return row("SELECT name,status,product_role,units_per_box FROM products WHERE id=? FOR UPDATE", id, "Product");
   }
 
-  private int boxStock(String locationId, String productId) {
-    return db.queryForList("SELECT boxes FROM back_office_location_stock WHERE location_id=? AND product_id=?",
-        Integer.class, locationId, productId).stream().findFirst().orElse(0);
+  private Stock stock(String locationId, String productId) {
+    return db.query("SELECT boxes,loose_minis FROM back_office_location_stock WHERE location_id=? AND product_id=?",
+        (row, index) -> new Stock(row.getInt("boxes"), row.getInt("loose_minis")), locationId, productId)
+        .stream().findFirst().orElse(new Stock(0, 0));
   }
 
-  private void writeBoxStock(String locationId, String productId, int before, int boxes) {
-    if (boxes == 0) {
+  private void writeStock(String locationId, String productId, Stock before, Stock after) {
+    if (after.empty()) {
       db.update("DELETE FROM back_office_location_stock WHERE location_id=? AND product_id=?", locationId, productId);
-    } else if (before == 0) {
-      db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes) VALUES(?,?,?)", locationId, productId, boxes);
+    } else if (before.empty()) {
+      db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES(?,?,?,?)",
+          locationId, productId, after.boxes(), after.looseMinis());
     } else {
-      db.update("UPDATE back_office_location_stock SET boxes=? WHERE location_id=? AND product_id=?", boxes, locationId, productId);
+      db.update("UPDATE back_office_location_stock SET boxes=?,loose_minis=? WHERE location_id=? AND product_id=?",
+          after.boxes(), after.looseMinis(), locationId, productId);
     }
   }
 

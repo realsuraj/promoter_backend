@@ -9,6 +9,8 @@ import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.hamcrest.Matchers.nullValue;
@@ -33,7 +35,12 @@ class ProductBoxTest {
     var source = new DriverManagerDataSource(
         "jdbc:h2:mem:box-" + UUID.randomUUID() + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
     TestDatabaseSchema.populate(source);
-    database = new JdbcTemplate(source);
+    database = new JdbcTemplate(source) {
+      @Override public List<Map<String, Object>> queryForList(String sql, Object... args) {
+        // H2 supports the stronger row lock but lacks PostgreSQL's KEY SHARE syntax.
+        return super.queryForList(sql.replace(" FOR KEY SHARE", " FOR UPDATE"), args);
+      }
+    };
     var audit = mock(AuditEvents.class);
     mvc = MockMvcBuilders.standaloneSetup(
         new ApiController(database, mock(TokenService.class), null, mock(LocationEvidenceService.class), audit),
@@ -139,6 +146,31 @@ class ProductBoxTest {
           .andExpect(status().isBadRequest());
     }
     assertEquals(24, database.queryForObject("SELECT units_per_box FROM products WHERE id='mini'", Integer.class));
+  }
+
+  @Test void countsOpenedMinisAndKeepsThemWhenSendingSealedBoxes() throws Exception {
+    database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
+    String stockPath = INVENTORY + "/locations/kiosk/products/mini/stock";
+    mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"boxes":3,"expectedBoxes":0,"looseMinis":11,"expectedLooseMinis":0}
+                """))
+        .andExpect(status().isOk());
+    mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"boxes":3,"expectedBoxes":3,"looseMinis":10,"expectedLooseMinis":0}
+                """))
+        .andExpect(status().isConflict());
+    mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"mini","boxes":3}
+                """))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(72));
+    mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.stocks[0].boxes").value(0))
+        .andExpect(jsonPath("$.stocks[0].looseMinis").value(11));
   }
 
   @Test void rejectsInvalidBoxSizesBeforeCreatingTheProduct() throws Exception {

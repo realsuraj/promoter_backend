@@ -549,7 +549,7 @@ class ApiController {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Product has sales history; set it inactive instead");
     if (!all("SELECT 1 FROM back_office_location_stock WHERE product_id=? UNION ALL " +
         "SELECT 1 FROM back_office_stock WHERE product_id=? AND boxes>0 LIMIT 1",id,id).isEmpty())
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"The product still has back-office boxes. Reconcile its stock before deleting it.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"The product still has back-office stock. Reconcile its stock before deleting it.");
     var stock = all("SELECT location_id AS \"locationId\", stock FROM product_location_stock WHERE product_id=? AND stock>0 ORDER BY location_id FOR UPDATE",id);
     db.update("DELETE FROM products WHERE id=?",id);
     audit.change(actor,DELETE,PRODUCT,id,product.get("name").toString(),productFields(product),Map.of(),
@@ -598,7 +598,7 @@ class ApiController {
       throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has stock. Reconcile its quantities before deleting it.");
     }
     if (!all("SELECT 1 FROM back_office_location_stock WHERE location_id=? LIMIT 1",id).isEmpty()) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has back-office boxes. Reconcile its quantities before deleting it.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has back-office stock. Reconcile its quantities before deleting it.");
     }
     var promoters = all("SELECT id,name FROM promoters WHERE location_id=? ORDER BY id",id);
     db.update("DELETE FROM product_location_stock WHERE location_id=?",id);

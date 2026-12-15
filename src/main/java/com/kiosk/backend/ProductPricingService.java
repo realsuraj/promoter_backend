@@ -100,6 +100,7 @@ final class ProductPricingService {
     }
     Integer unitsPerBox = (Integer) product.get("unitsPerBox");
     if (unitsPerBox == null) unitsPerBox = optionalBoxSize(changes.get("unitsPerBox"));
+    boolean wasChild = "CHILD".equals(product.get("role"));
     product.putAll(changes);
     String role = Objects.toString(product.getOrDefault("role", "PARENT"));
     String name = Objects.toString(product.get("name"),"").trim();
@@ -108,6 +109,11 @@ final class ProductPricingService {
     String status = Objects.toString(product.getOrDefault("status","Active"));
     String type = Objects.toString(product.getOrDefault("productType","SALE"));
     if (!Set.of("PARENT","CHILD").contains(role)) throw invalid("Choose Parent or Child.");
+    if (wasChild && "PARENT".equals(role) && Boolean.TRUE.equals(database.queryForObject("""
+        SELECT EXISTS(SELECT 1 FROM back_office_location_stock WHERE product_id=? AND loose_minis>0)
+        """, Boolean.class, productId))) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "Reconcile the loose minis before changing this product to a parent.");
+    }
     if (name.isBlank() || name.length()>160 || sku.length()>80) throw invalid("Enter a product name of up to 160 characters.");
     if (!Set.of("Active","Inactive").contains(status) || !Set.of("SALE","PACKAGING").contains(type))
       throw invalid("Invalid product status or type.");
