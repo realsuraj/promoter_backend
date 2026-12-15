@@ -24,4 +24,4 @@ KIOSK_BACKUP_DIR=/srv/promotermanagement/backups
 
 The release takes a schema backup before Spring Boot starts Flyway. A worker then takes hourly schema backups, retaining seven days by default. Back up the promoter image directory and signing key separately. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
 
-Bring the backend up before the first website release. The website reaches it as `backend:8080` on the shared Docker network. The production backend has no published host port.
+Bring the backend up before the first website release. The website at `https://resolvepro.in` reaches it as `backend:8080` on the shared Docker network. Host Nginx serves `https://backend.resolvepro.in` through the backend's loopback port `127.0.0.1:18444`. The public API base URL is `https://backend.resolvepro.in/api/v1`.

@@ -1,6 +1,8 @@
 services:
   backend:
     image: ${KIOSK_IMAGE:?Set the backend release image}
+    ports:
+      - '127.0.0.1:18444:8080'
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]

@@ -80,7 +80,7 @@ jobs:
       packages: read
     environment:
       name: production
-      url: https://resolvepro.in
+      url: https://backend.resolvepro.in/healthz
     concurrency:
       group: resolvepro-backend-production
       cancel-in-progress: false
