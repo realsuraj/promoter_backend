@@ -1,0 +1,193 @@
+package com.kiosk.backend;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.Resource;
+import org.springframework.http.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.nio.file.Files;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeParseException;
+import java.util.*;
+
+@RestController
+@RequestMapping("/api/v1")
+class PromoterPhotosController {
+  private static final int PAGE_SIZE = 24;
+  private final JdbcTemplate db;
+  private final PromoterPhotoFiles files;
+
+  PromoterPhotosController(JdbcTemplate db, PromoterPhotoFiles files) {
+    this.db = db;
+    this.files = files;
+  }
+
+  record Submission(String uploadId, String kind, String source, String capturedAt, Double latitude,
+                    Double longitude, Double accuracyMeters, String locationAt, String note) {}
+  record Photo(String id, String kind, String source, String imageUrl, String promoterId, String promoterName,
+               String employeeCode, String locationId, String locationName, String timezone, Instant capturedAt,
+               Instant uploadedAt, Double latitude, Double longitude, Double accuracyMeters, Instant locationAt,
+               String note) {}
+  record GalleryPage(List<Photo> items, String nextBefore) {}
+
+  @PostMapping(value = "/promoter/photos", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+  @Transactional
+  Photo upload(HttpServletRequest request, @RequestParam("file") MultipartFile file, @ModelAttribute Submission submission) {
+    Principal actor = actor(request);
+    if (!"PROMOTER".equals(actor.role()) || actor.promoterId() == null) throw forbidden();
+    String promoterId = actor.promoterId();
+    String uploadId = uuid(submission.uploadId()).toString();
+    // Serialize retries for the same promoter and snapshot the assignment at upload time.
+    var locks = db.queryForList("SELECT id FROM promoters WHERE id=? FOR UPDATE", String.class, promoterId);
+    if (locks.isEmpty()) throw missing();
+    var existing = db.query("SELECT * FROM promoter_photos WHERE promoter_id=? AND upload_id=?",
+        PromoterPhotosController::photo, promoterId, uploadId);
+    if (!existing.isEmpty()) return existing.get(0);
+
+    String kind = kind(submission.kind());
+    boolean work = "WORK".equals(kind);
+    String source = submission.source();
+    if (!"CAMERA".equals(source) && !"GALLERY".equals(source)) throw invalid("Choose the camera or gallery.");
+    Instant now = Instant.now();
+    OffsetDateTime capturedAt = "CAMERA".equals(source) ? time(submission.capturedAt(), now, "camera time") : null;
+    OffsetDateTime locationAt = work ? time(submission.locationAt(), now, "GPS time") : null;
+    if (work && (!inRange(submission.latitude(), -90, 90) || !inRange(submission.longitude(), -180, 180)
+        || !inRange(submission.accuracyMeters(), 0.01, 10_000) || locationAt.toInstant().isBefore(now.minusSeconds(300)))) {
+      throw invalid("A fresh GPS fix is required for a work photo.");
+    }
+    String note = Objects.toString(submission.note(), "").strip();
+    if (note.length() > 300) throw invalid("Enter a note of up to 300 characters.");
+    var assignment = db.queryForMap("SELECT name,employee_code,location_id,location,shift_timezone FROM promoter_details WHERE id=?", promoterId);
+    if (work && assignment.get("location_id") == null)
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "Assign a kiosk before uploading work photos.");
+
+    UUID id = UUID.randomUUID();
+    var image = files.read(file);
+    files.save(kind, id, image);
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+      @Override public void afterCompletion(int status) {
+        if (status == STATUS_ROLLED_BACK) files.discard(kind, id);
+      }
+    });
+    db.update("""
+        INSERT INTO promoter_photos(id,promoter_id,upload_id,kind,source,image_url,promoter_name,employee_code,
+          location_id,location_name,timezone,captured_at,uploaded_at,latitude,longitude,accuracy_meters,location_at,note)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """, id.toString(), promoterId, uploadId, kind, source, "/api/v1/photos/" + id,
+        assignment.get("name"), assignment.get("employee_code"), assignment.get("location_id"), assignment.get("location"),
+        assignment.get("shift_timezone"), capturedAt, Instant.now().atOffset(ZoneOffset.UTC),
+        work ? submission.latitude() : null, work ? submission.longitude() : null,
+        work ? submission.accuracyMeters() : null, locationAt, note.isBlank() ? null : note);
+    return find(id);
+  }
+
+  @GetMapping("/admin/promoter-photos")
+  GalleryPage gallery(HttpServletRequest request, @RequestParam(required = false) String kind,
+                      @RequestParam(required = false) UUID before) {
+    if (!AccessRoles.isAdmin(actor(request).role())) throw forbidden();
+    var query = new StringBuilder("SELECT * FROM promoter_photos WHERE 1=1");
+    var args = new ArrayList<Object>();
+    if (kind != null) {
+      query.append(" AND kind=?");
+      args.add(kind(kind));
+    }
+    if (before != null) {
+      var cursor = find(before);
+      var time = cursor.uploadedAt().atOffset(ZoneOffset.UTC);
+      query.append(" AND (uploaded_at < ? OR (uploaded_at = ? AND id < ?))");
+      Collections.addAll(args, time, time, cursor.id());
+    }
+    query.append(" ORDER BY uploaded_at DESC,id DESC LIMIT ?");
+    args.add(PAGE_SIZE + 1);
+    var rows = db.query(query.toString(), PromoterPhotosController::photo, args.toArray());
+    if (rows.size() <= PAGE_SIZE) return new GalleryPage(rows, null);
+    return new GalleryPage(rows.subList(0, PAGE_SIZE), rows.get(PAGE_SIZE - 1).id());
+  }
+
+  @GetMapping("/photos/{id}")
+  ResponseEntity<Resource> image(HttpServletRequest request, @PathVariable UUID id,
+                                 @RequestParam(defaultValue = "false") boolean thumbnail) {
+    Principal actor = actor(request);
+    Photo photo = find(id);
+    if (!AccessRoles.isAdmin(actor.role()) && !photo.promoterId().equals(actor.promoterId())) throw missing();
+    var path = files.path(photo.kind(), id, thumbnail);
+    if (!Files.isRegularFile(path)) throw missing();
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG)
+        .header("X-Content-Type-Options", "nosniff").body(new FileSystemResource(path));
+  }
+
+  private Photo find(UUID id) {
+    return db.query("SELECT * FROM promoter_photos WHERE id=?", PromoterPhotosController::photo, id.toString())
+        .stream().findFirst().orElseThrow(PromoterPhotosController::missing);
+  }
+
+  private static Photo photo(ResultSet row, int index) throws SQLException {
+    return new Photo(row.getString("id"), row.getString("kind"), row.getString("source"), row.getString("image_url"),
+        row.getString("promoter_id"), row.getString("promoter_name"), row.getString("employee_code"), row.getString("location_id"),
+        row.getString("location_name"), row.getString("timezone"), readTime(row, "captured_at"), readTime(row, "uploaded_at"),
+        row.getObject("latitude", Double.class), row.getObject("longitude", Double.class), row.getObject("accuracy_meters", Double.class),
+        readTime(row, "location_at"), row.getString("note"));
+  }
+
+  private static Instant readTime(ResultSet row, String field) throws SQLException {
+    var time = row.getObject(field, OffsetDateTime.class);
+    return time == null ? null : time.toInstant();
+  }
+
+  private static String kind(String value) {
+    if ("PROFILE".equals(value) || "WORK".equals(value)) return value;
+    throw invalid("Choose a profile or work photo.");
+  }
+
+  private static boolean inRange(Double value, double minimum, double maximum) {
+    return value != null && value >= minimum && value <= maximum;
+  }
+
+  private static OffsetDateTime time(String value, Instant now, String label) {
+    if (value == null) throw invalid("Missing " + label + ".");
+    try {
+      Instant timestamp = Instant.parse(value);
+      if (timestamp.isAfter(now.plusSeconds(300))) throw invalid("Check the phone clock for the " + label + ".");
+      return timestamp.atOffset(ZoneOffset.UTC);
+    } catch (DateTimeParseException error) {
+      throw invalid("Invalid " + label + ".");
+    }
+  }
+
+  private static UUID uuid(String value) {
+    if (value == null) throw invalid("Missing photo upload ID.");
+    try {
+      return UUID.fromString(value);
+    } catch (IllegalArgumentException error) {
+      throw invalid("Invalid photo upload ID.");
+    }
+  }
+
+  private static Principal actor(HttpServletRequest request) {
+    if (request.getAttribute("principal") instanceof Principal principal) return principal;
+    throw forbidden();
+  }
+
+  private static ResponseStatusException forbidden() {
+    return new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role.");
+  }
+
+  private static ResponseStatusException missing() {
+    return new ResponseStatusException(HttpStatus.NOT_FOUND, "Photo not found.");
+  }
+
+  private static ResponseStatusException invalid(String message) {
+    return new ResponseStatusException(HttpStatus.BAD_REQUEST, message);
+  }
+}

@@ -57,6 +57,23 @@ Verify the product count, parent links, stock by location and promoter assignmen
 - Promoter: profile, dashboard, sales, products, attendance today/history, targets, location status/events
 - `POST /sales` checks active products and stock, deducts inventory, and honors `Idempotency-Key`
 
+## Promoter photos
+
+In the mobile app, open **Profile** to change the profile photo or upload a work photo from the camera or gallery. Work photos include a new GPS reading when submitted. The admin **Promoter Photos** gallery shows the assigned kiosk, phone coordinates, GPS accuracy, camera time where available, and the server upload time.
+
+Without containers, the backend creates `profile/` and `work/` under `~/Documents/PromoterManagement/images` on the first upload. Set `PROMOTER_IMAGES_DIR` to use a different directory, including a redirected Documents folder. The `promoter_photos` table stores metadata and a server-relative image URL. The API requires an admin or the photo owner to view the file. Back up the image directory together with PostgreSQL.
+
+For Docker, create the photo directory on the Docker host and set these values in the environment or a `java-backend/.env` file before running `docker compose up --build -d` from `java-backend`:
+
+```dotenv
+PROMOTER_IMAGES_HOST_DIR=C:/Users/your-user/Documents/PromoterManagement/images
+DATABASE_URL=jdbc:postgresql://host.docker.internal:5432/kiosk
+DATABASE_USER=kiosk_app
+DATABASE_PASSWORD=your-database-password
+```
+
+Point `DATABASE_URL` at the PostgreSQL server reachable from the container. On Linux, make the host photo directory writable by container UID and GID `10001`. The host folder is mounted at `/var/lib/kiosk/images`, so container rebuilds keep the files and image URLs available. Compose keeps the signing key in a separate volume. When moving an existing server into Docker, use its existing `JWT_SECRET` if one is configured.
+
 Access tokens are signed bearer tokens with a 15-minute lifetime. Refresh tokens are random, rotated on use, stored as hashes, and revoked at logout or password change. Every request checks the active database session and current user role; inactive promoters cannot use their accounts. Passwords use BCrypt, admin setup requires an explicit environment password, and routes enforce admin/promoter roles. Use HTTPS and production-grade PostgreSQL credentials for real customer data.
 
 ## Parent and child product configuration

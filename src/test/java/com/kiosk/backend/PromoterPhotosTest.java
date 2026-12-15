@@ -1,0 +1,87 @@
+package com.kiosk.backend;
+
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.web.server.ResponseStatusException;
+
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class PromoterPhotosTest {
+  @TempDir Path directory;
+  private JdbcTemplate db;
+  private PromoterPhotosController photos;
+  private TransactionTemplate transactions;
+  private MockMultipartFile image;
+  private final MockHttpServletRequest promoter = request("PROMOTER", "owner");
+  private final MockHttpServletRequest admin = request("ADMIN", null);
+
+  @BeforeEach void setup() throws Exception {
+    var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
+    TestDatabaseSchema.populate(source);
+    db = new JdbcTemplate(source);
+    db.update("INSERT INTO locations(id,name) VALUES ('kiosk','Original kiosk')");
+    db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES ('owner','E1','Original name','kiosk')");
+    photos = new PromoterPhotosController(db, new PromoterPhotoFiles(directory.toString()));
+    transactions = new TransactionTemplate(new DataSourceTransactionManager(source));
+    var bytes = new ByteArrayOutputStream();
+    ImageIO.write(new BufferedImage(20, 10, BufferedImage.TYPE_INT_RGB), "png", bytes);
+    image = new MockMultipartFile("file", "phone.png", "image/png", bytes.toByteArray());
+  }
+
+  @Test void keepsOriginalMetadataAndReturnsSamePhotoOnRetry() throws Exception {
+    var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(), "WORK", "GALLERY", null,
+        19.2, 72.8, 6.5, Instant.now().toString(), "Display photo");
+    var photo = transactions.execute(status -> photos.upload(promoter, image, upload));
+    db.update("UPDATE promoters SET name='Renamed' WHERE id='owner'");
+    db.update("UPDATE locations SET name='Renamed kiosk' WHERE id='kiosk'");
+    assertEquals(photo, transactions.execute(status -> photos.upload(promoter, image, upload)));
+    assertEquals("Original name", photos.gallery(admin, "WORK", null).items().get(0).promoterName());
+    assertEquals("Original kiosk", photo.locationName());
+    assertEquals(19.2, photo.latitude());
+    assertNull(photo.capturedAt());
+    UUID id = UUID.fromString(photo.id());
+    assertTrue(Files.isRegularFile(directory.resolve("work/" + id + "-thumb.jpg")));
+    assertEquals(200, photos.image(promoter, id, false).getStatusCode().value());
+    assertEquals(404, assertThrows(ResponseStatusException.class,
+        () -> photos.image(request("PROMOTER", "someone-else"), id, false)).getStatusCode().value());
+    assertEquals(403, assertThrows(ResponseStatusException.class,
+        () -> photos.gallery(promoter, null, null)).getStatusCode().value());
+  }
+
+  @Test void removesBothImageFilesOnRollbackAndRejectsFakeImages() throws Exception {
+    var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(), "PROFILE", "CAMERA",
+        Instant.now().toString(), null, null, null, null, null);
+    var photo = transactions.execute(status -> {
+      var saved = photos.upload(promoter, image, upload);
+      status.setRollbackOnly();
+      return saved;
+    });
+    assertFalse(Files.exists(directory.resolve("profile/" + photo.id() + ".jpg")));
+    assertFalse(Files.exists(directory.resolve("profile/" + photo.id() + "-thumb.jpg")));
+    assertTrue(photos.gallery(admin, null, null).items().isEmpty());
+    var invalid = new MockMultipartFile("file", "fake.jpg", "image/jpeg", new byte[]{0, 1, 2});
+    assertEquals(400, assertThrows(ResponseStatusException.class,
+        () -> transactions.execute(status -> photos.upload(promoter, invalid, upload))).getStatusCode().value());
+  }
+
+  private static MockHttpServletRequest request(String role, String promoter) {
+    var request = new MockHttpServletRequest();
+    request.setAttribute("principal", new Principal("account", "login", role, "Display", promoter));
+    return request;
+  }
+}

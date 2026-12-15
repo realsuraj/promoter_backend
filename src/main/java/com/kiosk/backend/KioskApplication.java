@@ -183,7 +183,10 @@ class ApiController {
                location AS "locationName",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
                target_hours*60 AS "expectedMinutes",CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",
                CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
-               presence_interval_minutes AS "presenceIntervalMinutes",status FROM promoter_details WHERE id=?
+               presence_interval_minutes AS "presenceIntervalMinutes",status,
+               (SELECT image_url FROM promoter_photos f WHERE f.promoter_id=p.id AND f.kind='PROFILE'
+                 ORDER BY f.uploaded_at DESC,f.id DESC LIMIT 1) AS "profilePhotoUrl"
+        FROM promoter_details p WHERE id=?
         """,p.promoterId());
     m.put("coordinateRequestStatus",coordinateRequests.latestStatus(p.promoterId(),m.get("locationId")));
     m.put("shiftId","assigned");m.put("shiftName","Assigned shift");m.put("graceMinutes",10);

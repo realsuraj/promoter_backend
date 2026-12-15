@@ -43,6 +43,7 @@ final class TestDatabaseSchema {
         .replaceAll("CREATE UNIQUE INDEX (locations|app_users|product_categories)_(name|login)_idx",
             "ALTER TABLE $1 ADD COLUMN normalized_key VARCHAR(160) GENERATED ALWAYS AS (LOWER($2));\nCREATE UNIQUE INDEX $1_$2_idx");
     new ResourceDatabasePopulator(new ByteArrayResource(schema.getBytes(StandardCharsets.UTF_8))).execute(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__promoter_photos.sql")).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V2__remove_unassigned_stock.sql")).execute(source);
     String backOfficeMigration = new ClassPathResource("db/migration/V13__back_office_inventory.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(lower(name));", """
