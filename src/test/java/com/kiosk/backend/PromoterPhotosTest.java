@@ -8,6 +8,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockMultipartFile;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.server.ResponseStatusException;
 
@@ -20,6 +21,9 @@ import java.time.Instant;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class PromoterPhotosTest {
   @TempDir Path directory;
@@ -77,6 +81,23 @@ class PromoterPhotosTest {
     var invalid = new MockMultipartFile("file", "fake.jpg", "image/jpeg", new byte[]{0, 1, 2});
     assertEquals(400, assertThrows(ResponseStatusException.class,
         () -> transactions.execute(status -> photos.upload(promoter, invalid, upload))).getStatusCode().value());
+  }
+
+  @Test void promoterGalleryOnlyListsOwnPhotosAndRejectsAnotherOwnersCursor() throws Exception {
+    db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES ('other','E2','Other owner','kiosk')");
+    var other = request("PROMOTER", "other");
+    var first = transactions.execute(status -> photos.upload(promoter, image, new PromoterPhotosController.Submission(
+        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null)));
+    var second = transactions.execute(status -> photos.upload(other, image, new PromoterPhotosController.Submission(
+        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null)));
+    assertEquals(java.util.List.of(first), photos.ownGallery(promoter, null, null).items());
+    assertTrue(photos.ownGallery(promoter, "WORK", null).items().isEmpty());
+    assertEquals(404, assertThrows(ResponseStatusException.class,
+        () -> photos.ownGallery(promoter, null, UUID.fromString(second.id()))).getStatusCode().value());
+    MockMvcBuilders.standaloneSetup(photos).build()
+        .perform(get("/api/v1/promoter/photos").requestAttr("principal", promoter.getAttribute("principal")))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
+        .andExpect(jsonPath("$.items[0].id").value(first.id()));
   }
 
   private static MockHttpServletRequest request(String role, String promoter) {

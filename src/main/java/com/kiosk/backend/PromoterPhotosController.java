@@ -96,14 +96,31 @@ class PromoterPhotosController {
   GalleryPage gallery(HttpServletRequest request, @RequestParam(required = false) String kind,
                       @RequestParam(required = false) UUID before) {
     if (!AccessRoles.isAdmin(actor(request).role())) throw forbidden();
+    return page(kind, before, null);
+  }
+
+  @GetMapping("/promoter/photos")
+  GalleryPage ownGallery(HttpServletRequest request, @RequestParam(required = false) String kind,
+                         @RequestParam(required = false) UUID before) {
+    var promoter = actor(request);
+    if (!"PROMOTER".equals(promoter.role()) || promoter.promoterId() == null) throw forbidden();
+    return page(kind, before, promoter.promoterId());
+  }
+
+  private GalleryPage page(String kind, UUID before, String owner) {
     var query = new StringBuilder("SELECT * FROM promoter_photos WHERE 1=1");
     var args = new ArrayList<Object>();
+    if (owner != null) {
+      query.append(" AND promoter_id=?");
+      args.add(owner);
+    }
     if (kind != null) {
       query.append(" AND kind=?");
       args.add(kind(kind));
     }
     if (before != null) {
       var cursor = find(before);
+      if (owner != null && !owner.equals(cursor.promoterId())) throw missing();
       var time = cursor.uploadedAt().atOffset(ZoneOffset.UTC);
       query.append(" AND (uploaded_at < ? OR (uploaded_at = ? AND id < ?))");
       Collections.addAll(args, time, time, cursor.id());
