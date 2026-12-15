@@ -1,5 +1,7 @@
 # Kiosk Java API
 
+See the [backend deployment guide](deploy/README.md) for this repository’s GitHub Actions and production configuration.
+
 Spring Boot 3 service for the Flutter promoter app and React kiosk admin. Java 17 or newer and PostgreSQL 14+ are required. The Maven Wrapper downloads and runs the project's pinned Maven version automatically.
 
 ## Create the database
@@ -58,6 +60,8 @@ Verify the product count, parent links, stock by location and promoter assignmen
 - `POST /sales` checks active products and stock, deducts inventory, and honors `Idempotency-Key`
 
 ## Promoter photos
+
+For an all-in-one deployment with the admin website, a PostgreSQL container and hourly backups, use the [workspace Docker Compose guide](../DEPLOYMENT.md).
 
 In the mobile app, open **Profile** to change the profile photo or upload a work photo from the camera or gallery. Work photos include a new GPS reading when submitted. The admin **Promoter Photos** gallery shows the assigned kiosk, phone coordinates, GPS accuracy, camera time where available, and the server upload time.
 
