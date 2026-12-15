@@ -189,6 +189,7 @@ final class AttendanceDayService {
     String daily=recorded>=expected && expected>0 ? "FULL_DAY" : recorded*2>=expected && expected>0 ? "HALF_DAY"
         : recorded>0 ? "PARTIAL" : !reports.isEmpty() ? "PUNCH_RECORDED" : samples.isEmpty()
         ? (now.isBefore(end) ? "NOT_STARTED" : "NO_RECORDED_PRESENCE") : "GPS_RECORDED";
+    if(!reports.isEmpty() && "NOT_STARTED".equals(currentStatus)) currentStatus="WAITING_FOR_GPS";
     if(lastSample!=null && now.isBefore(end) && !now.isBefore(start) && now.isAfter(lastSample.plusSeconds(intervalSeconds+300))) currentStatus="LOCATION_STALE";
     var result=new LinkedHashMap<String,Object>();
     result.put("id",key.promoter()+"/"+key.date());result.put("promoterId",key.promoter());
@@ -198,7 +199,9 @@ final class AttendanceDayService {
     result.put("shiftStart",start.toString());result.put("shiftEnd",end.toString());
     result.put("status",daily);result.put("dailyStatus",daily);result.put("presenceStatus",currentStatus);
     result.put("expectedMinutes",expected);result.put("scheduledMinutes",scheduled);result.put("recordedMinutes",recorded);
-    result.put("workMinutes",workMinutes(samples,reports,now));
+    var work=workTime(samples,reports);
+    result.put("workMinutes",work.minutes());
+    result.put("firstPunchInAt",work.firstPunch()==null ? null : work.firstPunch().toString());
     // Older mobile builds still read the original attendance total fields.
     result.put("verifiedMinutes",recorded);result.put("verifiedSeconds",recorded*60);
     result.put("overtimeMinutes",overtime);result.put("unverifiedOvertimeMinutes",0);
@@ -266,40 +269,47 @@ final class AttendanceDayService {
     return minutes;
   }
 
-  private Long workMinutes(List<Map<String,Object>> samples,List<Map<String,Object>> reports,Instant now) {
+  private record WorkTime(Instant firstPunch,Long minutes) {}
+
+  private WorkTime workTime(List<Map<String,Object>> samples,List<Map<String,Object>> reports) {
     var sessions=new TreeMap<Instant,Instant>();
     for(var report:reports) {
       Instant in=instant(report.get("checked_in_at"));
       Instant out=report.get("checked_out_at")==null ? in.plus(PUNCH_LIMIT) : instant(report.get("checked_out_at"));
       sessions.merge(in,min(out,in.plus(PUNCH_LIMIT)),AttendanceDayService::min);
     }
+    var reportedStarts=new TreeSet<>(sessions.keySet());
+    var sampleStarts=new HashMap<Object,Instant>();
     for(var sample:samples) {
-      if(sample.get("punched_at")!=null && !instant(sample.get("captured_at")).isAfter(now)) {
-        Instant in=instant(sample.get("punched_at"));
-        sessions.putIfAbsent(in,in.plus(PUNCH_LIMIT));
-      }
+      if(sample.get("punched_at")==null) continue;
+      Instant in=instant(sample.get("punched_at"));
+      // GPS timestamps stored by older builds were rounded to milliseconds, while punches were truncated.
+      Instant reported=reportedStarts.floor(in);
+      if(reported!=null && !in.isAfter(reported.plusMillis(1))) in=reported;
+      sampleStarts.put(sample.get("event_id"),in);
+      sessions.putIfAbsent(in,in.plus(PUNCH_LIMIT));
     }
+    if(sessions.isEmpty()) return new WorkTime(null,null);
     var lastFixByPunch=new TreeMap<Instant,Instant>();
     for(var sample:samples) {
       Instant at=instant(sample.get("captured_at"));
-      if(at.isAfter(now)) continue;
-      Instant in=sample.get("punched_at")==null ? sessions.floorKey(at) : instant(sample.get("punched_at"));
+      Instant in=sampleStarts.get(sample.get("event_id"));
+      if(in==null) in=sessions.floorKey(at);
       if(in==null || at.isBefore(in) || at.isAfter(sessions.get(in))) continue;
       lastFixByPunch.merge(in,at,AttendanceDayService::max);
     }
-    if(lastFixByPunch.isEmpty()) return null;
     // Merge overlapping ranges and leave gaps between separate punches out of the total.
-    long seconds=0;
+    Duration elapsed=Duration.ZERO;
     Instant coveredUntil=null;
     for(var range:lastFixByPunch.entrySet()) {
       Instant from=coveredUntil==null ? range.getKey() : max(coveredUntil,range.getKey());
       Instant to=range.getValue();
       if(!to.isBefore(from)) {
-        seconds+=Duration.between(from,to).toSeconds();
+        elapsed=elapsed.plus(Duration.between(from,to));
         coveredUntil=to;
       }
     }
-    return seconds/60;
+    return new WorkTime(sessions.firstKey(),elapsed.toMinutes());
   }
 
   private long reportedMinutes(List<Map<String,Object>> reports,Instant start,Instant end,Instant now) {

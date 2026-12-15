@@ -275,12 +275,12 @@ class ApiController {
   }
   @PostMapping("/promoter/location-status") Map<String,Object> locationStatus(HttpServletRequest r,@RequestBody Map<String,String>b){require(r,"PROMOTER");return Map.of("status",b.getOrDefault("status","UNKNOWN"));}
 
-  @PostMapping("/promoter/punch-outs") List<String> savePunchOuts(
+  @PostMapping({"/promoter/punches","/promoter/punch-outs"}) List<String> savePunches(
       HttpServletRequest request,@RequestBody Map<String,List<Map<String,String>>> body) {
     var promoter=require(request,"PROMOTER");
     var punches=body.getOrDefault("punches",List.of());
-    if (punches.size()>100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A batch may contain at most 100 punch-outs.");
-    var service=new PromoterPunchOuts(db);
+    if (punches.size()>100) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A batch may contain at most 100 punches.");
+    var service=new PromoterPunches(db);
     var saved=new ArrayList<String>();
     for (var punch:punches) if (service.save(promoter.promoterId(),punch)) saved.add(punch.get("presenceId"));
     return saved;

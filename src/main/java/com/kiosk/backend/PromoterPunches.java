@@ -8,19 +8,22 @@ import java.time.*;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 
-/** Records completed device punches using the same identity as CSV imports. */
-final class PromoterPunchOuts {
+/** Records device punches using the same identity as CSV imports. */
+final class PromoterPunches {
   private static final ObjectMapper JSON=new ObjectMapper();
   private final JdbcTemplate db;
 
-  PromoterPunchOuts(JdbcTemplate db) { this.db=db; }
+  PromoterPunches(JdbcTemplate db) { this.db=db; }
 
   boolean save(String promoter,Map<String,String> punch) {
     String source=punch.get("presenceId"),location=punch.get("locationId"),access=punch.get("accessId");
     if (source==null || source.isBlank() || source.length()>120 || location==null || location.isBlank() || location.length()>80 ||
         (access!=null && access.length()>36)) return false;
-    LocalDateTime in=parse(punch.get("checkedInAt")),out=parse(punch.get("checkedOutAt"));
-    if (in==null || out==null || !out.isAfter(in) || out.isAfter(LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5))) return false;
+    String checkedOut=punch.get("checkedOutAt");
+    LocalDateTime in=parse(punch.get("checkedInAt")),out=parse(checkedOut);
+    LocalDateTime latest=LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5);
+    if (in==null || in.isAfter(latest) ||
+        (checkedOut!=null && (out==null || !out.isAfter(in) || out.isAfter(latest)))) return false;
 
     var existing=db.queryForList("""
         SELECT location_id,access_id,checked_in_at,checked_out_at,deleted_at
@@ -30,7 +33,7 @@ final class PromoterPunchOuts {
       var saved=existing.get(0);
       if (!location.equals(saved.get("location_id")) || !Objects.equals(access,saved.get("access_id")) ||
           !in.equals(((Timestamp)saved.get("checked_in_at")).toLocalDateTime())) return false;
-      if (saved.get("deleted_at")!=null) return true;
+      if (saved.get("deleted_at")!=null || out==null) return true;
       if (saved.get("checked_out_at") instanceof Timestamp recorded) return out.equals(recorded.toLocalDateTime());
       return db.update("""
           UPDATE presence_reports SET checked_out_at=? WHERE promoter_id=? AND source_presence_id=?
