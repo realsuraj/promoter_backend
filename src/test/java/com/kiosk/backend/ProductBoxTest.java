@@ -223,4 +223,32 @@ class ProductBoxTest {
     assertEquals(11, database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='mini' AND location_id='kiosk'", Integer.class));
     assertEquals(2, database.queryForObject("SELECT COUNT(*) FROM back_office_transfers WHERE boxes=0", Integer.class));
   }
+
+  @Test void sendsBoxesAndLooseUnitsTogetherAndOnlyAppliesEachTransferOnce() throws Exception {
+    database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',430)");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('kiosk','mini',2,20)");
+    String transfer = """
+        {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"mini","boxes":%d,"looseUnits":%d,"expectedUnitsPerBox":430}
+        """;
+    mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content(transfer.formatted(1, 21)))
+        .andExpect(status().isConflict());
+    mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content(transfer.formatted(0, 0)))
+        .andExpect(status().isBadRequest());
+    for (int attempt = 0; attempt < 2; attempt++) {
+      mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+              .content(transfer.formatted(1, 15)))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(445));
+    }
+    mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content(transfer.formatted(1, 14)))
+        .andExpect(status().isConflict());
+    mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.stocks[0].boxes").value(1))
+        .andExpect(jsonPath("$.stocks[0].looseMinis").value(5));
+    assertEquals(445, database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='mini' AND location_id='kiosk'", Integer.class));
+  }
 }
