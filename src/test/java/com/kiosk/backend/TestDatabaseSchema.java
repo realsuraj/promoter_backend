@@ -46,6 +46,7 @@ final class TestDatabaseSchema {
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__promoter_photos.sql")).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V2__remove_unassigned_stock.sql")).execute(source);
     String backOfficeMigration = new ClassPathResource("db/migration/V13__back_office_inventory.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("CHECK (boxes > 0)", "CONSTRAINT back_office_transfers_boxes_check CHECK (boxes > 0)")
         .replace("CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(lower(name));", """
             ALTER TABLE back_offices ADD COLUMN normalized_name VARCHAR(160) GENERATED ALWAYS AS (LOWER(name));
             CREATE UNIQUE INDEX back_offices_name_idx ON back_offices(normalized_name);
@@ -57,6 +58,7 @@ final class TestDatabaseSchema {
         new ByteArrayResource(locationStock.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V15__product_location_availability.sql"),
         new ClassPathResource("db/migration/V16__promoter_coordinate_approval.sql"),
-        new ClassPathResource("db/migration/V21__back_office_loose_minis.sql")).execute(source);
+        new ClassPathResource("db/migration/V21__back_office_loose_minis.sql"),
+        new ClassPathResource("db/migration/V22__back_office_loose_unit_transfers.sql")).execute(source);
   }
 }

@@ -193,4 +193,34 @@ class ProductBoxTest {
     }
     assertEquals(0, database.queryForObject("SELECT COUNT(*) FROM products", Integer.class));
   }
+
+  @Test void sendsLooseUnitsWithoutABoxSizeAndOnlyAppliesEachTransferOnce() throws Exception {
+    database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
+    database.update("INSERT INTO products(id,sku,name,price,product_role) VALUES('mini','MINI','Sample mini',0,'CHILD')");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('kiosk','mini',0,11)");
+    String transfer = """
+        {"requestId":"%s","locationId":"kiosk","productId":"mini","looseUnits":%d}
+        """;
+    String firstId = "a".repeat(32);
+    for (int attempt = 0; attempt < 2; attempt++) {
+      mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+              .content(transfer.formatted(firstId, 4)))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(4));
+    }
+    mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.stocks[0].looseMinis").value(7));
+    String secondId = "b".repeat(32);
+    for (String rejected : List.of(transfer.formatted(firstId, 5), transfer.formatted(secondId, 8))) {
+      mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+              .content(rejected))
+          .andExpect(status().isConflict());
+    }
+    mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content(transfer.formatted(secondId, 7)))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(7));
+    mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.stocks").isEmpty());
+    assertEquals(11, database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='mini' AND location_id='kiosk'", Integer.class));
+    assertEquals(2, database.queryForObject("SELECT COUNT(*) FROM back_office_transfers WHERE boxes=0", Integer.class));
+  }
 }

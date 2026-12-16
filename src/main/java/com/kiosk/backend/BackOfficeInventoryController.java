@@ -28,7 +28,8 @@ class BackOfficeInventoryController {
   record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes, BigDecimal looseMinis, BigDecimal expectedLooseMinis,
       BigDecimal expectedUnitsPerBox) {}
   record BoxSize(BigDecimal unitsPerBox, BigDecimal expectedUnitsPerBox) {}
-  record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox) {}
+  record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox,
+      BigDecimal looseUnits) {}
 
   private record Stock(int boxes, int looseMinis) {
     boolean empty() { return boxes == 0 && looseMinis == 0; }
@@ -97,31 +98,36 @@ class BackOfficeInventoryController {
   Map<String, Integer> transfer(HttpServletRequest request, @RequestBody Transfer body) {
     Principal actor = requireAdmin(request);
     if (body.requestId() == null || !body.requestId().matches("[0-9a-f]{32}")) throw badRequest("Invalid transfer request ID.");
-    int boxes = quantity(body.boxes(), 1, "Boxes to send");
+    if (body.boxes() != null && body.looseUnits() != null) throw badRequest("Choose either boxes or loose units to send.");
+    boolean sendLoose = body.looseUnits() != null;
+    int boxes = sendLoose ? 0 : quantity(body.boxes(), 1, "Boxes to send");
+    int loose = sendLoose ? quantity(body.looseUnits(), 1, "Loose units to send") : 0;
     // All changes for the same product take this lock first, including admin kiosk adjustments.
     var product = lockProduct(body.productId());
     var attempts = db.queryForList("SELECT * FROM back_office_transfers WHERE request_id=?", body.requestId());
     if (!attempts.isEmpty()) {
       var saved = attempts.get(0);
       if (!Objects.equals(saved.get("location_id"), body.locationId()) ||
-          !Objects.equals(saved.get("product_id"), body.productId()) || !saved.get("boxes").equals(boxes)) {
+          !Objects.equals(saved.get("product_id"), body.productId()) || !saved.get("boxes").equals(boxes) ||
+          (sendLoose && !saved.get("units").equals(loose))) {
         throw conflict("This transfer request ID has already been used.");
       }
       return Map.of("unitsMoved", (Integer) saved.get("units"));
     }
 
     if (!"Active".equals(product.get("status"))) throw conflict("Activate the product before transferring stock.");
-    int size = boxSize(product);
-    if (body.expectedUnitsPerBox() != null && size != quantity(body.expectedUnitsPerBox(), 1, "Expected units per box")) {
+    int size = sendLoose ? 0 : boxSize(product);
+    if (!sendLoose && body.expectedUnitsPerBox() != null && size != quantity(body.expectedUnitsPerBox(), 1, "Expected units per box")) {
       throw conflict("The box size changed. Refresh inventory and try again.");
     }
-    long total = (long) boxes * size;
+    long total = (long) boxes * size + loose;
     if (total > Integer.MAX_VALUE) throw badRequest("Send fewer boxes. The transfer exceeds the kiosk stock limit.");
     int units = (int) total;
     String location = lockLocation(body.locationId());
     ProductPricingService.requireAvailableAt(db, body.productId(), body.locationId());
     Stock before = stock(body.locationId(), body.productId());
     if (boxes > before.boxes()) throw conflict("There are not enough back-office boxes at this location.");
+    if (loose > before.looseMinis()) throw conflict("There are not enough loose units at this location. Refresh inventory and try again.");
 
     db.update("""
         INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING
@@ -129,8 +135,8 @@ class BackOfficeInventoryController {
     int kioskBefore = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
         Integer.class, body.productId(), body.locationId());
     if (kioskBefore > Integer.MAX_VALUE - units) throw conflict("The transfer would exceed the kiosk stock limit.");
-    int remaining = before.boxes() - boxes;
-    writeStock(body.locationId(), body.productId(), before, new Stock(remaining, before.looseMinis()));
+    Stock after = new Stock(before.boxes() - boxes, before.looseMinis() - loose);
+    writeStock(body.locationId(), body.productId(), before, after);
     db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
         kioskBefore + units, body.productId(), body.locationId());
     int recorded = db.update("""
@@ -139,8 +145,10 @@ class BackOfficeInventoryController {
         """, body.requestId(), body.locationId(), body.productId(), boxes, units);
     if (recorded != 1) throw conflict("This transfer request ID has already been used.");
     audit.change(actor, UPDATE, INVENTORY, body.productId(), (String) product.get("name"),
-        Map.of("boxes", before.boxes(), "kioskStock", kioskBefore), Map.of("boxes", remaining, "kioskStock", kioskBefore + units),
-        Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "unitsSent", units));
+        Map.of("boxes", before.boxes(), "looseMinis", before.looseMinis(), "kioskStock", kioskBefore),
+        Map.of("boxes", after.boxes(), "looseMinis", after.looseMinis(), "kioskStock", kioskBefore + units),
+        sendLoose ? Map.of("location", location, "looseUnitsSent", loose, "unitsSent", units)
+            : Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "unitsSent", units));
     return Map.of("unitsMoved", units);
   }
 
