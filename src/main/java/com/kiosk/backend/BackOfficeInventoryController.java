@@ -98,10 +98,9 @@ class BackOfficeInventoryController {
   Map<String, Integer> transfer(HttpServletRequest request, @RequestBody Transfer body) {
     Principal actor = requireAdmin(request);
     if (body.requestId() == null || !body.requestId().matches("[0-9a-f]{32}")) throw badRequest("Invalid transfer request ID.");
-    if (body.boxes() != null && body.looseUnits() != null) throw badRequest("Choose either boxes or loose units to send.");
-    boolean sendLoose = body.looseUnits() != null;
-    int boxes = sendLoose ? 0 : quantity(body.boxes(), 1, "Boxes to send");
-    int loose = sendLoose ? quantity(body.looseUnits(), 1, "Loose units to send") : 0;
+    int boxes = body.boxes() == null ? 0 : quantity(body.boxes(), 0, "Boxes to send");
+    int loose = body.looseUnits() == null ? 0 : quantity(body.looseUnits(), 0, "Loose units to send");
+    if (boxes == 0 && loose == 0) throw badRequest("Enter at least one sealed box or loose unit to send.");
     // All changes for the same product take this lock first, including admin kiosk adjustments.
     var product = lockProduct(body.productId());
     var attempts = db.queryForList("SELECT * FROM back_office_transfers WHERE request_id=?", body.requestId());
@@ -109,19 +108,19 @@ class BackOfficeInventoryController {
       var saved = attempts.get(0);
       if (!Objects.equals(saved.get("location_id"), body.locationId()) ||
           !Objects.equals(saved.get("product_id"), body.productId()) || !saved.get("boxes").equals(boxes) ||
-          (sendLoose && !saved.get("units").equals(loose))) {
+          !saved.get("loose_units").equals(loose)) {
         throw conflict("This transfer request ID has already been used.");
       }
       return Map.of("unitsMoved", (Integer) saved.get("units"));
     }
 
     if (!"Active".equals(product.get("status"))) throw conflict("Activate the product before transferring stock.");
-    int size = sendLoose ? 0 : boxSize(product);
-    if (!sendLoose && body.expectedUnitsPerBox() != null && size != quantity(body.expectedUnitsPerBox(), 1, "Expected units per box")) {
+    int size = boxes == 0 ? 0 : boxSize(product);
+    if (boxes > 0 && body.expectedUnitsPerBox() != null && size != quantity(body.expectedUnitsPerBox(), 1, "Expected units per box")) {
       throw conflict("The box size changed. Refresh inventory and try again.");
     }
     long total = (long) boxes * size + loose;
-    if (total > Integer.MAX_VALUE) throw badRequest("Send fewer boxes. The transfer exceeds the kiosk stock limit.");
+    if (total > Integer.MAX_VALUE) throw badRequest("Reduce the quantities. The transfer exceeds the kiosk stock limit.");
     int units = (int) total;
     String location = lockLocation(body.locationId());
     ProductPricingService.requireAvailableAt(db, body.productId(), body.locationId());
@@ -140,15 +139,15 @@ class BackOfficeInventoryController {
     db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
         kioskBefore + units, body.productId(), body.locationId());
     int recorded = db.update("""
-        INSERT INTO back_office_transfers(request_id,location_id,product_id,boxes,units)
-        VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING
-        """, body.requestId(), body.locationId(), body.productId(), boxes, units);
+        INSERT INTO back_office_transfers(request_id,location_id,product_id,boxes,units,loose_units)
+        VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING
+        """, body.requestId(), body.locationId(), body.productId(), boxes, units, loose);
     if (recorded != 1) throw conflict("This transfer request ID has already been used.");
     audit.change(actor, UPDATE, INVENTORY, body.productId(), (String) product.get("name"),
         Map.of("boxes", before.boxes(), "looseMinis", before.looseMinis(), "kioskStock", kioskBefore),
         Map.of("boxes", after.boxes(), "looseMinis", after.looseMinis(), "kioskStock", kioskBefore + units),
-        sendLoose ? Map.of("location", location, "looseUnitsSent", loose, "unitsSent", units)
-            : Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "unitsSent", units));
+        boxes == 0 ? Map.of("location", location, "looseUnitsSent", loose, "unitsSent", units)
+            : Map.of("location", location, "unitsPerBox", size, "boxesSent", boxes, "looseUnitsSent", loose, "unitsSent", units));
     return Map.of("unitsMoved", units);
   }
 

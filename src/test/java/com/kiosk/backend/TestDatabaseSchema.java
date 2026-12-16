@@ -59,6 +59,7 @@ final class TestDatabaseSchema {
         new ClassPathResource("db/migration/V15__product_location_availability.sql"),
         new ClassPathResource("db/migration/V16__promoter_coordinate_approval.sql"),
         new ClassPathResource("db/migration/V21__back_office_loose_minis.sql"),
-        new ClassPathResource("db/migration/V22__back_office_loose_unit_transfers.sql")).execute(source);
+        new ClassPathResource("db/migration/V22__back_office_loose_unit_transfers.sql"),
+        new ClassPathResource("db/migration/V23__combined_back_office_transfers.sql")).execute(source);
   }
 }
