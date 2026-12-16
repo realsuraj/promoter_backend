@@ -4,9 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
@@ -26,10 +24,10 @@ class AuditEventsTest {
   private MockMvc api;
 
   @BeforeEach
-  void setUp() {
+  void setUp() throws Exception {
     var source = new JdbcDataSource();
     source.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1");
-    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V6__audit_events.sql")).execute(source);
+    TestDatabaseSchema.populateInventoryAudit(source);
     audit = new AuditEvents(new JdbcTemplate(source), new ObjectMapper().findAndRegisterModules());
     api = MockMvcBuilders.standaloneSetup(new AuditEventsController(audit)).build();
   }

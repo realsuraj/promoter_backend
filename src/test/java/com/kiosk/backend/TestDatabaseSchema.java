@@ -11,6 +11,14 @@ import java.nio.charset.StandardCharsets;
 final class TestDatabaseSchema {
   private TestDatabaseSchema() {}
 
+  static void populateInventoryAudit(DataSource source) throws IOException {
+    String audit = new ClassPathResource("db/migration/V6__audit_events.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("CHECK (actor_role", "CONSTRAINT audit_events_actor_role_check CHECK (actor_role");
+    new ResourceDatabasePopulator(new ByteArrayResource(audit.getBytes(StandardCharsets.UTF_8)),
+        new ClassPathResource("db/migration/V18__promoter_profile_audit.sql"),
+        new ClassPathResource("db/migration/V24__promoter_inventory_counts.sql")).execute(source);
+  }
+
   static void populate(DataSource source) throws IOException {
     populateBeforeSuperAdmin(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql")).execute(source);

@@ -66,16 +66,31 @@ class AuditEvents {
     insert(actor, action, resource, id, label, Outcome.SUCCEEDED, new Payload(List.of(), details));
   }
 
+  void inventoryCount(Principal actor, String submissionId, String id, String label, Change change, Map<String, ?> details) {
+    insert(actor, Action.UPDATE, Resource.INVENTORY, id, label, Outcome.SUCCEEDED,
+        new Payload(List.of(change), details), submissionId);
+  }
+
+  Optional<Event> inventorySubmission(Principal actor, String submissionId) {
+    return db.query("SELECT " + SUMMARY + ", CAST(payload AS TEXT) AS details FROM audit_events WHERE actor_id=? AND inventory_submission_id=?",
+        (rs, index) -> event(rs, true), actor.id(), submissionId).stream().findFirst();
+  }
+
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public void rejectedImport(Principal actor, String filename, Map<String, ?> details) {
     insert(actor, Action.IMPORT, Resource.MOBILE_IMPORT, null, filename, Outcome.FAILED, new Payload(List.of(), details));
   }
 
   private void insert(Principal actor, Action action, Resource resource, String id, String label, Outcome outcome, Payload payload) {
+    insert(actor, action, resource, id, label, outcome, payload, null);
+  }
+
+  private void insert(Principal actor, Action action, Resource resource, String id, String label, Outcome outcome, Payload payload,
+      String submissionId) {
     db.update("""
-        INSERT INTO audit_events(actor_id,actor_login,actor_name,actor_role,action,resource,record_id,record_label,outcome,payload)
-        VALUES(?,?,?,?,?,?,?,?,?,CAST(? AS JSONB))
-        """, actor.id(), actor.login(), actor.name(), actor.role(), action.name(), resource.name(), id, label, outcome.name(), json(payload));
+        INSERT INTO audit_events(actor_id,actor_login,actor_name,actor_role,action,resource,record_id,record_label,outcome,payload,inventory_submission_id)
+        VALUES(?,?,?,?,?,?,?,?,?,CAST(? AS JSONB),?)
+        """, actor.id(), actor.login(), actor.name(), actor.role(), action.name(), resource.name(), id, label, outcome.name(), json(payload), submissionId);
   }
 
   Page page(Filter filter, Long before, int limit) {

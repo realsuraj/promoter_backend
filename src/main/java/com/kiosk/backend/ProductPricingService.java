@@ -12,7 +12,7 @@ import java.util.*;
 
 /** Parent products own a price and unit count; child products can belong to many parents. */
 final class ProductPricingService {
-  private static final String AVAILABLE_AT_LOCATION = """
+  static final String AVAILABLE_AT_LOCATION = """
       (p.available_at_all_locations OR EXISTS (
         SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=?
       ))
