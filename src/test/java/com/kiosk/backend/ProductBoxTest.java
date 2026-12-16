@@ -3,6 +3,8 @@ package com.kiosk.backend;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -148,13 +150,21 @@ class ProductBoxTest {
     assertEquals(24, database.queryForObject("SELECT units_per_box FROM products WHERE id='mini'", Integer.class));
   }
 
-  @Test void countsOpenedMinisAndKeepsThemWhenSendingSealedBoxes() throws Exception {
+  @ParameterizedTest
+  @ValueSource(strings = {"CHILD", "PARENT"})
+  void editsLooseUnitsAndKeepsThemWhenSendingSealedBoxes(String role) throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
-    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
-    String stockPath = INVENTORY + "/locations/kiosk/products/mini/stock";
+    int price = "PARENT".equals(role) ? 199 : 0;
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('pack','PACK','Sample pack',?,?,24)", price, role);
+    String stockPath = INVENTORY + "/locations/kiosk/products/pack/stock";
     mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
             .content("""
-                {"boxes":3,"expectedBoxes":0,"looseMinis":11,"expectedLooseMinis":0}
+                {"boxes":3,"expectedBoxes":0,"looseMinis":11,"expectedLooseMinis":0,"expectedUnitsPerBox":20}
+                """))
+        .andExpect(status().isConflict());
+    mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"boxes":3,"expectedBoxes":0,"looseMinis":11,"expectedLooseMinis":0,"expectedUnitsPerBox":24}
                 """))
         .andExpect(status().isOk());
     mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
@@ -164,7 +174,7 @@ class ProductBoxTest {
         .andExpect(status().isConflict());
     mvc.perform(post(INVENTORY + "/transfers").requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
             .content("""
-                {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"mini","boxes":3}
+                {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"pack","boxes":3}
                 """))
         .andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(72));
     mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))

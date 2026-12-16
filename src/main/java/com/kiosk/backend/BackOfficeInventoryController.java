@@ -25,7 +25,8 @@ class BackOfficeInventoryController {
     this.audit = audit;
   }
 
-  record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes, BigDecimal looseMinis, BigDecimal expectedLooseMinis) {}
+  record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes, BigDecimal looseMinis, BigDecimal expectedLooseMinis,
+      BigDecimal expectedUnitsPerBox) {}
   record BoxSize(BigDecimal unitsPerBox, BigDecimal expectedUnitsPerBox) {}
   record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox) {}
 
@@ -67,22 +68,23 @@ class BackOfficeInventoryController {
   void setStock(HttpServletRequest request, @PathVariable String locationId, @PathVariable String productId,
       @RequestBody BoxStock body) {
     Principal actor = requireAdmin(request);
-    int boxes = quantity(body.boxes(), 0, "Box stock");
-    int expected = quantity(body.expectedBoxes(), 0, "Previous box stock");
+    int boxes = quantity(body.boxes(), 0, "Sealed boxes");
+    int expected = quantity(body.expectedBoxes(), 0, "Previous sealed boxes");
     var product = lockProduct(productId);
-    boolean countMinis = body.looseMinis() != null || body.expectedLooseMinis() != null;
-    if (countMinis && !"CHILD".equals(product.get("product_role"))) {
-      throw conflict("Loose minis can only be counted for child products.");
+    boolean editLoose = body.looseMinis() != null || body.expectedLooseMinis() != null;
+    if (!editLoose || boxes > 0 || !"CHILD".equals(product.get("product_role"))) boxSize(product);
+    if (body.expectedUnitsPerBox() != null &&
+        !Objects.equals(product.get("units_per_box"), quantity(body.expectedUnitsPerBox(), 1, "Expected units per box"))) {
+      throw conflict("The box size changed. Refresh inventory and try again.");
     }
-    if (!countMinis || boxes > 0) boxSize(product);
     String location = lockLocation(locationId);
     ProductPricingService.requireAvailableAt(db, productId, locationId);
     Stock before = stock(locationId, productId);
-    int minis = countMinis ? quantity(body.looseMinis(), 0, "Loose minis") : before.looseMinis();
-    int expectedMinis = countMinis ? quantity(body.expectedLooseMinis(), 0, "Previous loose minis") : before.looseMinis();
-    Stock after = new Stock(boxes, minis);
+    int loose = editLoose ? quantity(body.looseMinis(), 0, "Loose units") : before.looseMinis();
+    int expectedLoose = editLoose ? quantity(body.expectedLooseMinis(), 0, "Previous loose units") : before.looseMinis();
+    Stock after = new Stock(boxes, loose);
     if (after.equals(before)) return;
-    if (before.boxes() != expected || before.looseMinis() != expectedMinis) {
+    if (before.boxes() != expected || before.looseMinis() != expectedLoose) {
       throw conflict("Stock changed. Refresh inventory and try again.");
     }
     writeStock(locationId, productId, before, after);
