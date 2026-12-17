@@ -66,6 +66,23 @@ class ProductBoxTest {
         .andExpect(jsonPath("$.unitsPerBox").value(24));
   }
 
+  @Test void editsBackOfficeAndKioskMinimumsIndependently() throws Exception {
+    database.update("INSERT INTO products(id,sku,name,price,units_per_box,minimum_stock) VALUES('pack','PACK','Pack',20,10,3)");
+    String path = PRODUCTS + "/pack/minimum-stock";
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"backOfficeMinimumStock\":20}"))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.minimumStock").value(3))
+        .andExpect(jsonPath("$.backOfficeMinimumStock").value(20));
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"minimumStock\":5}"))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.minimumStock").value(5))
+        .andExpect(jsonPath("$.backOfficeMinimumStock").value(20));
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("{\"minimumStock\":10,\"backOfficeMinimumStock\":1.5}"))
+        .andExpect(status().isBadRequest());
+    assertEquals(5, database.queryForObject("SELECT minimum_stock FROM products WHERE id='pack'", Integer.class));
+  }
+
   @Test void configuresAnExistingProductForBackOfficeInventory() throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
     var created = mvc.perform(post(PRODUCTS).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)

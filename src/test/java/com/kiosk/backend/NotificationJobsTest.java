@@ -1,0 +1,110 @@
+package com.kiosk.backend;
+
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.ZonedDateTime;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+class NotificationJobsTest {
+  private static final ZonedDateTime REPORT_TIME = ZonedDateTime.parse("2026-06-01T08:00:00+05:30[Asia/Kolkata]");
+  private final NotificationMail mail = mock(NotificationMail.class);
+  private JdbcTemplate db;
+  private NotificationJobs jobs;
+
+  @BeforeEach
+  void setUp() throws Exception {
+    var source = new JdbcDataSource();
+    source.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
+    TestDatabaseSchema.populate(source);
+    db = new JdbcTemplate(source);
+    db.update("INSERT INTO locations(id,name) VALUES('market','Market'),('mall','Mall')");
+    db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP1','Test Promoter','market')");
+    db.update("""
+        INSERT INTO products(id,sku,name,price,product_role,units_per_box,minimum_stock,back_office_minimum_stock,available_at_all_locations)
+        VALUES('mini','MINI','Mini',0,'CHILD',10,5,22,FALSE)
+        """);
+    db.update("INSERT INTO product_available_locations(product_id,location_id) VALUES('mini','market')");
+    jobs = new NotificationJobs(db, mail, new DataSourceTransactionManager(source));
+    when(mail.configured()).thenReturn(true);
+  }
+
+  @Test
+  void settingsRequireSuperAdminAndValidRecipients() {
+    var settings = new NotificationSettingsController(db, mail, mock(AuditEvents.class));
+    var request = new MockHttpServletRequest();
+    request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
+    var enabled = new NotificationSettingsController.Update("sales@example.com", true, false, true,
+        "stock@example.com", true, 0);
+    assertEquals(403, assertThrows(ResponseStatusException.class, () -> settings.update(request, enabled)).getStatusCode().value());
+
+    request.setAttribute("principal", new Principal("owner", "owner", "SUPER_ADMIN", "Owner", null));
+    var invalid = new NotificationSettingsController.Update("sales@example.com", true, false, false, "", true, 0);
+    assertEquals(400, assertThrows(ResponseStatusException.class, () -> settings.update(request, invalid)).getStatusCode().value());
+    assertEquals(new NotificationSettingsController.Preferences("sales@example.com", true, false, true,
+        "stock@example.com", true, 1), settings.update(request, enabled).preferences());
+    var stale = new NotificationSettingsController.Update("other@example.com", true, false, false, "", false, 0);
+    assertEquals(409, assertThrows(ResponseStatusException.class, () -> settings.update(request, stale)).getStatusCode().value());
+  }
+
+  @Test
+  void sendsSelectedSalesPeriodsUsingIstAndSkipsDeliveredPeriods() {
+    db.update("UPDATE notification_settings SET sales_email='sales@example.com',daily_sales=TRUE,weekly_sales=TRUE,monthly_sales=TRUE");
+    db.update("""
+        INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,location_id,deleted_at,deleted_by) VALUES
+          ('included','1','staff',TIMESTAMP '2026-05-30 18:30:00',120.50,'CONFIRMED','market',NULL,NULL),
+          ('next-day','2','staff',TIMESTAMP '2026-05-31 18:30:00',200,'CONFIRMED','market',NULL,NULL),
+          ('rejected','3','staff',TIMESTAMP '2026-05-31 00:00:00',300,'REJECTED','market',NULL,NULL),
+          ('deleted','4','staff',TIMESTAMP '2026-05-31 00:00:00',400,'CONFIRMED','market',TIMESTAMP '2026-05-31 01:00:00','admin')
+        """);
+    db.update("""
+        INSERT INTO sale_items(id,sale_id,product_id,product_name,quantity,unit_price)
+        VALUES('item1','included','mini','Mini',2,30.25),('item2','included','mini','Mini',2,30)
+        """);
+
+    jobs.deliver(REPORT_TIME);
+    jobs.deliver(REPORT_TIME.plusMinutes(15));
+
+    verify(mail).send(eq("sales@example.com"), eq("Daily sales report | 31 May 2026"),
+        contains("Market | Orders 1 | Items 4 | INR 120.50"));
+    verify(mail).send(eq("sales@example.com"), eq("Weekly sales report | 25 May 2026 to 31 May 2026"),
+        contains("Sales revenue: INR 120.50"));
+    verify(mail).send(eq("sales@example.com"), eq("Monthly sales report | 1 May 2026 to 31 May 2026"),
+        contains("Confirmed orders: 1"));
+    verify(mail, times(3)).send(anyString(), anyString(), anyString());
+  }
+
+  @Test
+  void stockAlertsRetryFailuresAndRearmAfterRecovery() {
+    db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('market','mini',2,2)");
+    doThrow(new IllegalStateException("SMTP delivery failed")).doNothing().when(mail).send(anyString(), anyString(), anyString());
+
+    jobs.deliver(REPORT_TIME);
+    assertEquals(0, db.queryForObject("SELECT COUNT(*) FROM notification_low_stock", Integer.class));
+    jobs.deliver(REPORT_TIME.plusMinutes(15));
+    jobs.deliver(REPORT_TIME.plusMinutes(30));
+    assertEquals(2, db.queryForObject("SELECT COUNT(*) FROM notification_low_stock", Integer.class));
+    verify(mail, times(2)).send(eq("stock@example.com"), eq("Low stock alert | 2 balances"), argThat(body ->
+        body.contains("Market | Back office | Mini (MINI) | 22 minis available, minimum 22")
+            && body.contains("Market | Kiosk | Mini (MINI) | 0 minis available, minimum 5") && !body.contains("Mall")));
+
+    db.update("UPDATE back_office_location_stock SET loose_minis=3");
+    jobs.deliver(REPORT_TIME.plusMinutes(45));
+    assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM notification_low_stock", Integer.class));
+    db.update("UPDATE back_office_location_stock SET loose_minis=2");
+    jobs.deliver(REPORT_TIME.plusMinutes(60));
+    verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"), contains("Back office"));
+    verify(mail, times(3)).send(anyString(), anyString(), anyString());
+  }
+}

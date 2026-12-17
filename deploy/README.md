@@ -26,6 +26,21 @@ The release takes a schema backup before Spring Boot starts Flyway. A worker the
 
 Bring the backend up before the first website release. The website at `https://resolvepro.in` reaches it as `backend:8080` on the shared Docker network. Host Nginx serves `https://backend.resolvepro.in` through the backend's loopback port `127.0.0.1:18444`. The public API base URL is `https://backend.resolvepro.in/api/v1`.
 
+## Configure email delivery
+
+Add the SMTP host and sender address to `runtime.env` before enabling email from **Administration → Settings**. Supply the SMTP username and password together if the relay requires authentication. Port `587` uses STARTTLS. For an implicit TLS relay, set `KIOSK_SMTP_PORT=465` and `KIOSK_SMTP_IMPLICIT_TLS=true`.
+
+```dotenv
+KIOSK_SMTP_HOST=
+KIOSK_SMTP_PORT=587
+KIOSK_SMTP_FROM=
+KIOSK_SMTP_USERNAME=
+KIOSK_SMTP_PASSWORD=
+KIOSK_SMTP_IMPLICIT_TLS=false
+```
+
+Super admins choose the recipients and enable daily, weekly, or monthly sales reports and stock alerts. The backend checks every 15 minutes and sends the latest completed sales period for each enabled frequency when it is due and has yet to be delivered. Reports become due at 8:00 a.m. IST each day, each Monday, or on the first of the month. Stock alerts cover kiosk and back-office balances at or below their product minimum. A balance can alert again after a check finds that it recovered above its minimum.
+
 ## Restore a full backup
 
 Download the ZIP from **Administration → Backup**. The Java exporter writes one CSV per application table under `database/`, along with migration and sequence metadata. Promoter photos are stored under `images/`. In production, the export covers the `kiosk_management` schema. The server signing key and deployment configuration are backed up separately.

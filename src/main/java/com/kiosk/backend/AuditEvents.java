@@ -16,7 +16,7 @@ import java.util.*;
 @Service
 class AuditEvents {
   enum Action { CREATE, UPDATE, DELETE, IMPORT, EXPORT, SIGN_IN, CHANGE_PASSWORD }
-  enum Resource { ADMIN, PRODUCT, INVENTORY, LOCATION, PROMOTER, CATEGORY, SALES, ATTENDANCE, MOBILE_IMPORT, LOGIN_CSV, AUDIT_LOG, BACKUP }
+  enum Resource { ADMIN, PRODUCT, INVENTORY, LOCATION, PROMOTER, CATEGORY, SALES, ATTENDANCE, MOBILE_IMPORT, LOGIN_CSV, AUDIT_LOG, BACKUP, SETTINGS }
   enum Outcome { SUCCEEDED, FAILED }
 
   record Change(String field, Object before, Object after) {}
@@ -32,7 +32,7 @@ class AuditEvents {
       String action, String resource, String recordId, String recordLabel, String outcome, JsonNode payload) {}
   record Page(List<Event> events, Long nextBefore) {}
 
-  private static final Set<String> HIDDEN_FIELDS = Set.of("mobile", "email", "imageUrl");
+  private static final Set<String> HIDDEN_FIELDS = Set.of("mobile", "email", "imageUrl", "salesEmail", "stockEmail");
   private static final String SUMMARY = """
       id, occurred_at, actor_id, actor_login, actor_name, actor_role, action, resource, record_id, record_label, outcome
       """;

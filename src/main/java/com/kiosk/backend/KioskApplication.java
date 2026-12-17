@@ -13,6 +13,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.EnableScheduling;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.filter.OncePerRequestFilter;
@@ -33,6 +34,7 @@ import static com.kiosk.backend.AuditEvents.Action.*;
 import static com.kiosk.backend.AuditEvents.Resource.*;
 
 @SpringBootApplication
+@EnableScheduling
 public class KioskApplication {
   public static void main(String[] args) throws Exception {
     if (args.length > 0 && "restore-backup".equals(args[0])) {
@@ -254,7 +256,7 @@ class ApiController {
   private List<Map<String,Object>> saleRecords(String promoterId) {
     String query = """
         SELECT s.id,s.transaction_id AS "transactionId",s.created_at AS "createdAt",s.total_amount AS "totalAmount",
-               s.status,s.location_id AS "locationId",p.name AS promoter,p.location
+               s.status,s.location_id AS "locationId",s.promoter_id AS "promoterId",p.name AS promoter,p.location
         FROM sales s JOIN promoter_details p ON p.id=s.promoter_id
         WHERE s.deleted_at IS NULL
         """;
@@ -265,6 +267,7 @@ class ApiController {
       var timestamp = (java.sql.Timestamp)sale.get("createdAt");
       String utc = timestamp.toLocalDateTime().toInstant(ZoneOffset.UTC).toString();
       if (promoterId != null) {
+        sale.remove("promoterId");
         sale.remove("promoter");
         sale.remove("location");
       }
@@ -313,6 +316,7 @@ class ApiController {
     String query = """
         SELECT p.id,p.sku,p.name,p.image_url AS "imageUrl",c.name AS category,p.category_id AS "categoryId",
                p.product_role AS "role",p.total_quantity AS "totalQuantity",p.minimum_stock AS "minimumStock",
+               p.back_office_minimum_stock AS "backOfficeMinimumStock",
                p.units_per_box AS "unitsPerBox",p.available_at_all_locations,
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
@@ -548,11 +552,18 @@ class ApiController {
   @Transactional @PatchMapping("/admin/products/{id}/minimum-stock")
   Map<String,Object> editProductMinimumStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
     Principal actor = require(request,"ADMIN");
-    var before = one("SELECT minimum_stock AS \"minimumStock\" FROM products WHERE id=? FOR UPDATE",id);
-    db.update("UPDATE products SET minimum_stock=? WHERE id=?",stockValue(body.get("minimumStock")),id);
+    var before = one("""
+        SELECT minimum_stock AS "minimumStock",back_office_minimum_stock AS "backOfficeMinimumStock"
+        FROM products WHERE id=? FOR UPDATE
+        """,id);
+    int kiosk = body.containsKey("minimumStock") || !body.containsKey("backOfficeMinimumStock")
+        ? stockValue(body.get("minimumStock")) : (int) before.get("minimumStock");
+    int backOffice = body.containsKey("backOfficeMinimumStock")
+        ? stockValue(body.get("backOfficeMinimumStock")) : (int) before.get("backOfficeMinimumStock");
+    db.update("UPDATE products SET minimum_stock=?,back_office_minimum_stock=? WHERE id=?",kiosk,backOffice,id);
     var product = adminProduct(id);
     audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),before,
-        Map.of("minimumStock",product.get("minimumStock")),Map.of());
+        Map.of("minimumStock",kiosk,"backOfficeMinimumStock",backOffice),Map.of());
     return product;
   }
 
