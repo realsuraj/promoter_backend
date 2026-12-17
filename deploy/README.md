@@ -1,4 +1,4 @@
-# Backend releases for resolvepro.in
+# Backend releases for backenduidadmin.resolvepro.in
 
 The workflow belongs to `realsuraj/promoter_backend`. Open a feature or fix branch from `main` and merge through a pull request after **Backend CI and deployment / check** passes. To deploy, run the workflow from `main` or set the repository variable `KIOSK_AUTO_DEPLOY=true` to deploy after a successful merge. Production deployment uses the exact GHCR image digest reported by the publish job.
 
@@ -24,7 +24,7 @@ KIOSK_BACKUP_DIR=/srv/promotermanagement/backups
 
 The release takes a schema backup before Spring Boot starts Flyway. A worker then takes hourly schema backups, retaining seven days by default. Super admins can also create a downloadable ZIP of the `kiosk_management` schema and uploaded photos from **Administration → Backup**. The backend stages the ZIP in the existing state volume and expires it after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
 
-Bring the backend up before the first website release. The website at `https://resolvepro.in` reaches it as `backend:8080` on the shared Docker network. Host Nginx serves `https://backend.resolvepro.in` through the backend's loopback port `127.0.0.1:18444`. The public API base URL is `https://backend.resolvepro.in/api/v1`.
+Bring the backend up before the first website release. The website at `https://udiadmin.resolvepro.in` reaches it as `backend:8080` on the shared Docker network. The [backend Nginx virtual host](host-nginx.conf) routes `https://backenduidadmin.resolvepro.in` to `127.0.0.1:18444`. The public API base URL is `https://backenduidadmin.resolvepro.in/api/v1`. Keep the old `backend.resolvepro.in` virtual host active while installed mobile versions still use it.
 
 ## Configure email delivery
 

@@ -459,6 +459,40 @@ class ApiController {
   }
 
   @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/kiosk-stock-history")
+  Map<String,Object> kioskStockHistory(HttpServletRequest request, @RequestParam String productId,
+      @RequestParam String locationId,
+      @RequestParam @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate from,
+      @RequestParam @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate to) {
+    require(request,"ADMIN");
+    if (to.isBefore(from) || java.time.temporal.ChronoUnit.DAYS.between(from,to) >= 366)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select a date range of up to 366 days.");
+    var zone = ZoneId.of("Asia/Kolkata");
+    var start = from.atStartOfDay(zone).toOffsetDateTime();
+    var end = to.plusDays(1).atStartOfDay(zone).toOffsetDateTime();
+    var opening = db.queryForList("""
+        SELECT balance FROM kiosk_stock_history
+        WHERE product_id=? AND location_id=? AND observed_at<?
+        ORDER BY observed_at DESC,id DESC LIMIT 1
+        """, Integer.class,productId,locationId,start);
+    var days = all("""
+        SELECT day::text AS date, MIN(balance) AS low, MAX(balance) AS high,
+               (ARRAY_AGG(balance ORDER BY observed_at,id))[1] AS first,
+               (ARRAY_AGG(balance ORDER BY observed_at DESC,id DESC))[1] AS close
+        FROM (
+          SELECT CAST(observed_at AT TIME ZONE 'Asia/Kolkata' AS DATE) AS day, observed_at,id,balance
+          FROM kiosk_stock_history
+          WHERE product_id=? AND location_id=? AND observed_at>=? AND observed_at<?
+        ) observations
+        GROUP BY day ORDER BY day
+        """,productId,locationId,start,end);
+    var result = new LinkedHashMap<String,Object>();
+    result.put("opening",opening.isEmpty() ? null : opening.get(0));
+    result.put("days",days);
+    return result;
+  }
+
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
   @GetMapping("/admin/attendance/{promoterId}/{day}")
   Map<String,Object> attendanceDetails(HttpServletRequest request,@PathVariable String promoterId,
       @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
