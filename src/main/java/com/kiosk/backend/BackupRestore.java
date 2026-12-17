@@ -134,12 +134,15 @@ final class BackupRestore {
       statement.execute("SET CONSTRAINTS ALL DEFERRED");
       statement.execute("TRUNCATE " + String.join(", ", tables.stream()
           .map(table -> BackupDatabase.name(schema, table)).toList()));
+      String stockTable = tables.contains("kiosk_stock_history") ? BackupDatabase.name(schema, "product_location_stock") : null;
+      if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " DISABLE TRIGGER kiosk_stock_history_trigger");
       for (String table : tables) {
         try (var csv = zip.getInputStream(zip.getEntry("database/" + table + ".csv"))) {
           copy.copyIn("COPY " + BackupDatabase.name(schema, table)
               + " FROM STDIN WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", csv);
         }
       }
+      if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
       statement.execute("SET CONSTRAINTS ALL IMMEDIATE");
       for (String key : foreignKeys) statement.execute(key + " NOT DEFERRABLE");
       for (String sequence : BackupDatabase.sequences(connection, schema).keySet()) {
