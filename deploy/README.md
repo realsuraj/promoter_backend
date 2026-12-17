@@ -28,7 +28,9 @@ Bring the backend up before the first website release. The website at `https://r
 
 ## Configure email delivery
 
-Add the SMTP host and sender address to `runtime.env` before enabling email from **Administration → Settings**. Supply the SMTP username and password together if the relay requires authentication. Port `587` uses STARTTLS. For an implicit TLS relay, set `KIOSK_SMTP_PORT=465` and `KIOSK_SMTP_IMPLICIT_TLS=true`.
+In **Administration → Settings → Email sender**, select Gmail or Google Workspace and enter the sender mailbox and its Google app password. The app checks authentication over STARTTLS before saving the sender. Google Workspace accounts must allow app passwords. Keep `notification-mail.key` from the backend state volume in the private server backup. The database holds the encrypted app password and needs that same key after a restore.
+
+For **Server SMTP**, add the SMTP host and sender address to `runtime.env`. Supply the SMTP username and password together if the relay requires authentication. Port `587` uses STARTTLS. For an implicit TLS relay, set `KIOSK_SMTP_PORT=465` and `KIOSK_SMTP_IMPLICIT_TLS=true`.
 
 ```dotenv
 KIOSK_SMTP_HOST=
@@ -39,7 +41,7 @@ KIOSK_SMTP_PASSWORD=
 KIOSK_SMTP_IMPLICIT_TLS=false
 ```
 
-Super admins choose the recipients and enable daily, weekly, or monthly sales reports and stock alerts. The backend checks every 15 minutes and sends the latest completed sales period for each enabled frequency when it is due and has yet to be delivered. Reports become due at 8:00 a.m. IST each day, each Monday, or on the first of the month. Stock alerts cover kiosk and back-office balances at or below their product minimum. A balance can alert again after a check finds that it recovered above its minimum.
+Super admins choose the recipients and enable daily, weekly, or monthly sales reports and stock alerts. The backend checks every 15 minutes and sends the latest completed sales period for each enabled frequency when it is due and has yet to be delivered. Reports become due at 8:00 a.m. IST each day, each Monday, or on the first of the month. A stock rule applies at every location where the product is available. It can track kiosk stock, back-office stock, or their combined total. The alert fires at or below the minimum and rearms after stock recovers above it.
 
 ## Restore a full backup
 

@@ -62,6 +62,9 @@ final class TestDatabaseSchema {
     String locationStock = new ClassPathResource("db/migration/V14__back_office_stock_by_location.sql")
         .getContentAsString(StandardCharsets.UTF_8)
         .replace("CHECK (boxes > 0)", "CONSTRAINT back_office_location_stock_boxes_check CHECK (boxes > 0)");
+    String notificationSettings = new ClassPathResource("db/migration/V25__notification_settings.sql")
+        .getContentAsString(StandardCharsets.UTF_8)
+        .replace("CHECK (area IN", "CONSTRAINT notification_low_stock_area_check CHECK (area IN");
     new ResourceDatabasePopulator(new ByteArrayResource(backOfficeMigration.getBytes(StandardCharsets.UTF_8)),
         new ByteArrayResource(locationStock.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V15__product_location_availability.sql"),
@@ -69,6 +72,7 @@ final class TestDatabaseSchema {
         new ClassPathResource("db/migration/V21__back_office_loose_minis.sql"),
         new ClassPathResource("db/migration/V22__back_office_loose_unit_transfers.sql"),
         new ClassPathResource("db/migration/V23__combined_back_office_transfers.sql"),
-        new ClassPathResource("db/migration/V25__notification_settings.sql")).execute(source);
+        new ByteArrayResource(notificationSettings.getBytes(StandardCharsets.UTF_8)),
+        new ClassPathResource("db/migration/V26__notification_sender_and_total_stock.sql")).execute(source);
   }
 }
