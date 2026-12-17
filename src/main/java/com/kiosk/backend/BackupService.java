@@ -33,7 +33,6 @@ final class BackupService {
   private static final org.slf4j.Logger log = LoggerFactory.getLogger(BackupService.class);
   private final BackupArchive generator;
   private final Path directory;
-  private final Path dump;
   private final Path archive;
   private final java.util.concurrent.ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
   private String owner;
@@ -43,13 +42,12 @@ final class BackupService {
   BackupService(BackupArchive generator, @Value("${kiosk.web-backup-dir}") String directory) {
     this.generator = generator;
     this.directory = Path.of(directory).toAbsolutePath().normalize();
-    this.dump = this.directory.resolve("working.dump");
     this.archive = this.directory.resolve("backup.zip");
   }
 
   @PostConstruct
   void removeInterruptedBackup() {
-    delete(dump);
+    delete(directory.resolve("working.dump"));
     delete(archive);
   }
 
@@ -68,7 +66,6 @@ final class BackupService {
       } else {
         Files.createDirectories(directory);
       }
-      Files.deleteIfExists(dump);
       Files.deleteIfExists(archive);
     } catch (IOException error) {
       log.warn("Unable to prepare the web backup directory", error);
@@ -100,7 +97,7 @@ final class BackupService {
 
   private void generate(UUID id, String filename) {
     try {
-      generator.write(dump, archive);
+      generator.write(archive);
       synchronized (this) {
         current = new Status(id, State.READY, filename, Instant.now().plus(RETENTION));
         worker.schedule(() -> expire(id), RETENTION.toMillis(), TimeUnit.MILLISECONDS);
@@ -112,8 +109,6 @@ final class BackupService {
       synchronized (this) {
         current = new Status(id, State.FAILED, filename, null);
       }
-    } finally {
-      delete(dump);
     }
   }
 

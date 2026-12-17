@@ -25,3 +25,17 @@ KIOSK_BACKUP_DIR=/srv/promotermanagement/backups
 The release takes a schema backup before Spring Boot starts Flyway. A worker then takes hourly schema backups, retaining seven days by default. Super admins can also create a downloadable ZIP of the `kiosk_management` schema and uploaded photos from **Administration → Backup**. The backend stages the ZIP in the existing state volume and expires it after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
 
 Bring the backend up before the first website release. The website at `https://resolvepro.in` reaches it as `backend:8080` on the shared Docker network. Host Nginx serves `https://backend.resolvepro.in` through the backend's loopback port `127.0.0.1:18444`. The public API base URL is `https://backend.resolvepro.in/api/v1`.
+
+## Restore a full backup
+
+Download the ZIP from **Administration → Backup**. The Java exporter writes one CSV per application table under `database/`, along with migration and sequence metadata. Promoter photos are stored under `images/`. In production, the export covers the `kiosk_management` schema. The server signing key and deployment configuration are backed up separately.
+
+Provision a new, empty PostgreSQL database owned by the recovery application role. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to that database. Leave the recovery application stopped during the restore. Run the backend JAR from the release that produced the archive, with an image path that does not exist and whose parent directory is writable:
+
+```sh
+java -jar kiosk-backend.jar restore-backup /secure/kiosk-backup.zip /srv/promotermanagement/recovered-images
+```
+
+The command uses Flyway to rebuild the archived schema version and loads the table data in a single transaction. If a restore fails after Flyway runs, provision another empty recovery database and use an unused image path for the retry. After a successful restore, configure the recovery backend to use the recovered database and photo directory. Verify sign-in, sales, inventory, attendance, and photo access before switching traffic.
+
+Earlier ZIPs containing `database.dump` and hourly server `.dump` archives use PostgreSQL's native archive format. Restore those with PostgreSQL's `pg_restore` to a separate empty database.

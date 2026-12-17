@@ -1,73 +1,36 @@
 package com.kiosk.backend;
 
+import org.postgresql.PGConnection;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import javax.sql.DataSource;
 import java.io.IOException;
-import java.net.URI;
-import java.net.URLDecoder;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.List;
-import java.util.Map;
-import java.util.concurrent.TimeUnit;
+import java.util.Properties;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
 @Component
 final class BackupArchive {
-  private final String jdbcUrl;
-  private final String username;
-  private final String password;
+  private final DataSource database;
   private final Path images;
 
-  BackupArchive(@Value("${spring.datasource.url}") String jdbcUrl,
-                @Value("${spring.datasource.username}") String username,
-                @Value("${spring.datasource.password}") String password,
+  BackupArchive(DataSource database,
                 @Value("${kiosk.promoter-images-dir}") String images) {
-    this.jdbcUrl = jdbcUrl;
-    this.username = username;
-    this.password = password;
+    this.database = database;
     this.images = Path.of(images).toAbsolutePath().normalize();
   }
 
-  void write(Path dump, Path archive) throws IOException, InterruptedException {
-    var database = URI.create(jdbcUrl.substring("jdbc:".length()));
-    if (!"postgresql".equals(database.getScheme()) || database.getHost() == null
-        || database.getPath() == null || database.getPath().length() <= 1) {
-      throw new IOException("The backup requires a PostgreSQL connection URL with a host and database.");
-    }
-    var settings = query(database.getRawQuery());
-    var command = new ArrayList<>(List.of("pg_dump", "--format=custom", "--no-password",
-        "--lock-wait-timeout=30s", "--file=" + dump));
-    // Production shares a database with other applications. Export only the configured kiosk schema.
-    if (settings.containsKey("currentSchema")) {
-      command.add("--strict-names");
-      for (String schema : settings.get("currentSchema").split(",", -1)) {
-        if (schema.isBlank()) throw new IOException("The backup database schema is empty.");
-        command.add("--schema=\"" + schema.strip().replace("\"", "\"\"") + "\"");
-      }
-    }
-
-    var environment = new HashMap<>(Map.of("PGHOST", database.getHost(),
-        "PGPORT", Integer.toString(database.getPort() < 0 ? 5432 : database.getPort()),
-        "PGDATABASE", database.getPath().substring(1), "PGUSER", username, "PGPASSWORD", password,
-        "PGCONNECT_TIMEOUT", "10", "PGSSLMODE", settings.getOrDefault("sslmode",
-            "true".equalsIgnoreCase(settings.get("ssl")) ? "verify-full" : "prefer")));
-    for (String option : List.of("sslcert", "sslkey", "sslrootcert", "sslcrl")) {
-      if (settings.containsKey(option)) environment.put("PG" + option.toUpperCase(java.util.Locale.ROOT), settings.get(option));
-    }
-    run(command, environment);
-    run(List.of("pg_restore", "--exit-on-error", "--file=-", dump.toString()), Map.of());
-
+  void write(Path archive) throws IOException, InterruptedException {
     try (var zip = new ZipOutputStream(Files.newOutputStream(archive, StandardOpenOption.CREATE_NEW))) {
-      zip.setLevel(0); // The database dump and JPEGs are already compressed.
-      add(zip, "database.dump", dump);
+      writeDatabase(zip);
       for (String category : List.of("profile", "work")) {
         Path directory = images.resolve(category);
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) continue;
@@ -75,8 +38,13 @@ final class BackupArchive {
         try (var photos = Files.newDirectoryStream(directory, "*.jpg")) {
           for (Path photo : photos) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            if (Files.isRegularFile(photo, LinkOption.NOFOLLOW_LINKS)) {
-              add(zip, "images/" + category + "/" + photo.getFileName(), photo);
+            String entry = "images/" + category + "/" + photo.getFileName();
+            if (BackupDatabase.PHOTO.matcher(entry).matches() && Files.isRegularFile(photo, LinkOption.NOFOLLOW_LINKS)) {
+              zip.putNextEntry(new ZipEntry(entry));
+              try (var source = Files.newInputStream(photo, LinkOption.NOFOLLOW_LINKS)) {
+                source.transferTo(zip);
+              }
+              zip.closeEntry();
             }
           }
         }
@@ -84,35 +52,41 @@ final class BackupArchive {
     }
   }
 
-  private static Map<String, String> query(String query) {
-    var result = new HashMap<String, String>();
-    if (query != null) for (String parameter : query.split("&")) {
-      String[] parts = parameter.split("=", 2);
-      result.put(URLDecoder.decode(parts[0], StandardCharsets.UTF_8),
-          parts.length == 2 ? URLDecoder.decode(parts[1], StandardCharsets.UTF_8) : "");
-    }
-    return result;
-  }
+  private void writeDatabase(ZipOutputStream zip) throws IOException, InterruptedException {
+    try (var connection = database.getConnection()) {
+      connection.setReadOnly(true);
+      connection.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+      connection.setAutoCommit(false);
+      String schema = connection.getSchema();
+      var metadata = new Properties();
+      metadata.setProperty("format", "kiosk-csv-1");
+      metadata.setProperty("schema", schema);
+      metadata.setProperty("version", BackupDatabase.version(connection, schema));
 
-  private static void run(List<String> command, Map<String, String> environment)
-      throws IOException, InterruptedException {
-    var builder = new ProcessBuilder(command).redirectOutput(ProcessBuilder.Redirect.DISCARD)
-        .redirectError(ProcessBuilder.Redirect.DISCARD);
-    builder.environment().putAll(environment);
-    var process = builder.start();
-    try {
-      if (!process.waitFor(10, TimeUnit.MINUTES)) throw new IOException(command.get(0) + " timed out.");
-      if (process.exitValue() != 0) throw new IOException(command.get(0) + " failed with exit code " + process.exitValue());
-    } finally {
-      if (process.isAlive()) process.destroyForcibly();
-    }
-  }
-
-  private static void add(ZipOutputStream zip, String name, Path file) throws IOException {
-    try (var source = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
-      zip.putNextEntry(new ZipEntry(name));
-      source.transferTo(zip);
+      var copy = connection.unwrap(PGConnection.class).getCopyAPI();
+      for (String table : BackupDatabase.tables(connection, schema)) {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        zip.putNextEntry(new ZipEntry("database/" + table + ".csv"));
+        copy.copyOut("COPY " + BackupDatabase.name(schema, table)
+            + " TO STDOUT WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", zip);
+        zip.closeEntry();
+      }
+      for (var sequence : BackupDatabase.sequences(connection, schema).entrySet()) {
+        try (var statement = connection.createStatement();
+             var row = statement.executeQuery("SELECT last_value, is_called FROM "
+                 + BackupDatabase.name(schema, sequence.getKey()))) {
+          row.next();
+          long next = row.getLong(1);
+          if (row.getBoolean(2)) next = Math.addExact(next, sequence.getValue());
+          metadata.setProperty("sequence." + sequence.getKey(), Long.toString(next));
+        }
+      }
+      zip.putNextEntry(new ZipEntry("database/backup.properties"));
+      metadata.store(zip, null);
       zip.closeEntry();
+      connection.commit();
+    } catch (SQLException error) {
+      throw new IOException("Could not export the kiosk database.", error);
     }
   }
 }

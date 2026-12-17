@@ -34,7 +34,13 @@ import static com.kiosk.backend.AuditEvents.Resource.*;
 
 @SpringBootApplication
 public class KioskApplication {
-  public static void main(String[] args) { SpringApplication.run(KioskApplication.class, args); }
+  public static void main(String[] args) throws Exception {
+    if (args.length > 0 && "restore-backup".equals(args[0])) {
+      BackupRestore.run(args);
+      return;
+    }
+    SpringApplication.run(KioskApplication.class, args);
+  }
 
   @Bean BCryptPasswordEncoder passwordEncoder() { return new BCryptPasswordEncoder(); }
   @Bean WebMvcConfigurer cors() { return new WebMvcConfigurer() { public void addCorsMappings(CorsRegistry r) { r.addMapping("/api/**").allowedOriginPatterns("*").allowedMethods("GET","POST","PUT","PATCH","DELETE","OPTIONS").allowedHeaders("*"); } }; }
