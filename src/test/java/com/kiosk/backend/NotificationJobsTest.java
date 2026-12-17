@@ -63,6 +63,30 @@ class NotificationJobsTest {
   }
 
   @Test
+  void savesAndDeliversMultipleRecipientsWithoutExposingTheirAddresses() throws Exception {
+    var settings = new NotificationSettingsController(db, mail, mock(AuditEvents.class));
+    var request = new MockHttpServletRequest();
+    request.setAttribute("principal", new Principal("owner", "owner", "SUPER_ADMIN", "Owner", null));
+    String sales = String.join(", ", java.util.stream.IntStream.range(0, 12)
+        .mapToObj(index -> "sales-reports-" + index + "@example.com").toList());
+    var invalid = new NotificationSettingsController.Update(sales + ", invalid", true, false, false, "", false, 0);
+    assertEquals(400, assertThrows(ResponseStatusException.class, () -> settings.update(request, invalid)).getStatusCode().value());
+    var update = new NotificationSettingsController.Update(sales, true, false, false,
+        "stock@example.com, backup@example.com, stock@example.com", true, 0);
+    var saved = settings.update(request, update).preferences();
+    assertEquals(sales, saved.salesEmail());
+    assertEquals("stock@example.com, backup@example.com", saved.stockEmail());
+    jobs.deliver(REPORT_TIME);
+    verify(mail).send(eq(saved.salesEmail()), startsWith("Daily sales report"), anyString());
+    verify(mail).send(eq(saved.stockEmail()), startsWith("Low stock alert"), anyString());
+
+    var message = new jakarta.mail.internet.MimeMessage(jakarta.mail.Session.getInstance(new java.util.Properties()));
+    NotificationMail.setRecipients(message, saved.stockEmail());
+    assertEquals(null, message.getRecipients(jakarta.mail.Message.RecipientType.TO));
+    assertEquals(2, message.getRecipients(jakarta.mail.Message.RecipientType.BCC).length);
+  }
+
+  @Test
   void sendsSelectedSalesPeriodsUsingIstAndSkipsDeliveredPeriods() {
     db.update("UPDATE notification_settings SET sales_email='sales@example.com',daily_sales=TRUE,weekly_sales=TRUE,monthly_sales=TRUE");
     db.update("""

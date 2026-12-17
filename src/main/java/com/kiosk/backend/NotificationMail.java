@@ -13,6 +13,7 @@ import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.Properties;
 
 @Component
@@ -81,14 +82,14 @@ class NotificationMail {
     }
   }
 
-  void send(String recipient, String subject, String body) {
+  void send(String recipients, String subject, String body) {
     var sender = sender();
     if (!configured(sender)) throw new IllegalStateException("Email sender is not configured.");
     var connection = sender.usesServer() ? server : google(sender.email(), credentials.decrypt(sender.email(), sender.encryptedPassword()));
     try {
       var message = new MimeMessage(connection.session());
       message.setFrom(new InternetAddress(connection.from(), true));
-      message.setRecipient(Message.RecipientType.TO, new InternetAddress(recipient, true));
+      setRecipients(message, recipients);
       message.setSubject(subject, StandardCharsets.UTF_8.name());
       message.setText(body, StandardCharsets.UTF_8.name());
       message.setSentDate(new Date());
@@ -96,6 +97,23 @@ class NotificationMail {
     } catch (MessagingException failure) {
       throw new IllegalStateException("SMTP delivery failed", failure);
     }
+  }
+
+  static void setRecipients(MimeMessage message, String recipients) throws MessagingException {
+    var addresses = recipientAddresses(recipients);
+    message.setRecipients(addresses.length == 1 ? Message.RecipientType.TO : Message.RecipientType.BCC, addresses);
+  }
+
+  static InternetAddress[] recipientAddresses(String value) throws AddressException {
+    var addresses = new LinkedHashSet<InternetAddress>();
+    for (var address : InternetAddress.parse(value, true)) {
+      if (address.getPersonal() != null || !validAddress(address.getAddress())) {
+        throw new AddressException("Invalid notification recipient");
+      }
+      addresses.add(address);
+    }
+    if (addresses.isEmpty()) throw new AddressException("At least one recipient is required");
+    return addresses.toArray(InternetAddress[]::new);
   }
 
   static boolean validAddress(String value) {
