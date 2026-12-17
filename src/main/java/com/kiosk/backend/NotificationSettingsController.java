@@ -87,7 +87,7 @@ class NotificationSettingsController {
     return address;
   }
 
-  private static Principal requireSuperAdmin(HttpServletRequest request) {
+  static Principal requireSuperAdmin(HttpServletRequest request) {
     if (request.getAttribute("principal") instanceof Principal user && "SUPER_ADMIN".equals(user.role())) return user;
     throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Super admin access is required.");
   }

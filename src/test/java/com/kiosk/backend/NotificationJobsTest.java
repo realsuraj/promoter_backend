@@ -3,15 +3,19 @@ package com.kiosk.backend;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.ZonedDateTime;
+import java.nio.file.Path;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
@@ -21,6 +25,7 @@ class NotificationJobsTest {
   private final NotificationMail mail = mock(NotificationMail.class);
   private JdbcTemplate db;
   private NotificationJobs jobs;
+  @TempDir Path state;
 
   @BeforeEach
   void setUp() throws Exception {
@@ -106,5 +111,44 @@ class NotificationJobsTest {
     jobs.deliver(REPORT_TIME.plusMinutes(60));
     verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"), contains("Back office"));
     verify(mail, times(3)).send(anyString(), anyString(), anyString());
+  }
+
+  @Test
+  void totalMinimumUsesCombinedStockAtEachLocation() {
+    db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
+    db.update("UPDATE products SET minimum_stock=0,back_office_minimum_stock=0,total_minimum_stock=27 WHERE id='mini'");
+    db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',5)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('market','mini',2,2)");
+    jobs.deliver(REPORT_TIME);
+    jobs.deliver(REPORT_TIME.plusMinutes(15));
+    verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"),
+        contains("Market | Total (kiosk + back office) | Mini (MINI) | 27 minis available, minimum 27"));
+    assertEquals("TOTAL", db.queryForObject("SELECT area FROM notification_low_stock", String.class));
+  }
+
+  @Test
+  void verifiesGoogleBeforeStoringAnEncryptedSenderCredential() throws Exception {
+    String stateFile = state.resolve("jwt-secret").toString();
+    var credentials = new NotificationCredentials(stateFile);
+    var smtp = spy(new NotificationMail(db, credentials, "", 587, "", "", "", false));
+    var controller = new NotificationSenderController(db, smtp, credentials, mock(AuditEvents.class));
+    var request = new MockHttpServletRequest();
+    var response = new MockHttpServletResponse();
+    String email = "reports@example.com";
+    String password = "abcdabcdabcdabcd";
+    var update = new NotificationSenderController.Update("GOOGLE_WORKSPACE", email, "abcd abcd abcd abcd", 0);
+    request.setAttribute("principal", new Principal("admin", "admin", "ADMIN", "Admin", null));
+    assertEquals(403, assertThrows(ResponseStatusException.class, () -> controller.update(request, response, update)).getStatusCode().value());
+    request.setAttribute("principal", new Principal("owner", "owner", "SUPER_ADMIN", "Owner", null));
+    doThrow(new jakarta.mail.AuthenticationFailedException()).doNothing().when(smtp).verifyGoogle(email, password);
+    assertEquals(422, assertThrows(ResponseStatusException.class, () -> controller.update(request, response, update)).getStatusCode().value());
+    assertEquals("SERVER_SMTP", smtp.sender().provider());
+    var saved = controller.update(request, response, update);
+    assertEquals(new NotificationSenderController.SenderSettings("GOOGLE_WORKSPACE", email, true, 1), saved);
+    assertEquals(saved, controller.read(request, response));
+    assertEquals("no-store", response.getHeader("Cache-Control"));
+    assertNotEquals(password, smtp.sender().encryptedPassword());
+    assertEquals(password, new NotificationCredentials(stateFile).decrypt(email, smtp.sender().encryptedPassword()));
+    assertEquals(409, assertThrows(ResponseStatusException.class, () -> controller.update(request, response, update)).getStatusCode().value());
   }
 }

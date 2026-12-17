@@ -316,7 +316,7 @@ class ApiController {
     String query = """
         SELECT p.id,p.sku,p.name,p.image_url AS "imageUrl",c.name AS category,p.category_id AS "categoryId",
                p.product_role AS "role",p.total_quantity AS "totalQuantity",p.minimum_stock AS "minimumStock",
-               p.back_office_minimum_stock AS "backOfficeMinimumStock",
+               p.back_office_minimum_stock AS "backOfficeMinimumStock",p.total_minimum_stock AS "totalMinimumStock",
                p.units_per_box AS "unitsPerBox",p.available_at_all_locations,
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
@@ -553,17 +553,21 @@ class ApiController {
   Map<String,Object> editProductMinimumStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
     Principal actor = require(request,"ADMIN");
     var before = one("""
-        SELECT minimum_stock AS "minimumStock",back_office_minimum_stock AS "backOfficeMinimumStock"
+        SELECT minimum_stock AS "minimumStock",back_office_minimum_stock AS "backOfficeMinimumStock",
+               total_minimum_stock AS "totalMinimumStock"
         FROM products WHERE id=? FOR UPDATE
         """,id);
-    int kiosk = body.containsKey("minimumStock") || !body.containsKey("backOfficeMinimumStock")
-        ? stockValue(body.get("minimumStock")) : (int) before.get("minimumStock");
+    if (before.keySet().stream().noneMatch(body::containsKey))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide a stock minimum to update.");
+    int kiosk = body.containsKey("minimumStock") ? stockValue(body.get("minimumStock")) : (int) before.get("minimumStock");
     int backOffice = body.containsKey("backOfficeMinimumStock")
         ? stockValue(body.get("backOfficeMinimumStock")) : (int) before.get("backOfficeMinimumStock");
-    db.update("UPDATE products SET minimum_stock=?,back_office_minimum_stock=? WHERE id=?",kiosk,backOffice,id);
+    int total = body.containsKey("totalMinimumStock")
+        ? stockValue(body.get("totalMinimumStock")) : (int) before.get("totalMinimumStock");
+    db.update("UPDATE products SET minimum_stock=?,back_office_minimum_stock=?,total_minimum_stock=? WHERE id=?",kiosk,backOffice,total,id);
     var product = adminProduct(id);
     audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),before,
-        Map.of("minimumStock",kiosk,"backOfficeMinimumStock",backOffice),Map.of());
+        Map.of("minimumStock",kiosk,"backOfficeMinimumStock",backOffice,"totalMinimumStock",total),Map.of());
     return product;
   }
 
