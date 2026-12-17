@@ -1,5 +1,7 @@
 package com.kiosk.backend;
 
+import jakarta.mail.internet.AddressException;
+import jakarta.mail.internet.InternetAddress;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.HttpStatus;
@@ -10,6 +12,8 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Arrays;
+import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/v1/admin/settings/notifications")
@@ -80,11 +84,16 @@ class NotificationSettingsController {
   }
 
   private static String recipient(String value, boolean required, String purpose) {
-    String address = Objects.toString(value, "").strip();
-    if ((required || !address.isEmpty()) && !NotificationMail.validAddress(address)) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Enter a valid email address for " + purpose + ".");
+    String list = Objects.toString(value, "").strip();
+    if (list.isEmpty() && !required) return "";
+    try {
+      return Arrays.stream(NotificationMail.recipientAddresses(list))
+          .map(InternetAddress::getAddress)
+          .collect(Collectors.joining(", "));
+    } catch (AddressException invalid) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
+          "Enter valid email addresses for " + purpose + ", separated by commas.");
     }
-    return address;
   }
 
   static Principal requireSuperAdmin(HttpServletRequest request) {

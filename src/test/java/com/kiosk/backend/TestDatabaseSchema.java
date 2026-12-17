@@ -73,6 +73,7 @@ final class TestDatabaseSchema {
         new ClassPathResource("db/migration/V22__back_office_loose_unit_transfers.sql"),
         new ClassPathResource("db/migration/V23__combined_back_office_transfers.sql"),
         new ByteArrayResource(notificationSettings.getBytes(StandardCharsets.UTF_8)),
-        new ClassPathResource("db/migration/V26__notification_sender_and_total_stock.sql")).execute(source);
+        new ClassPathResource("db/migration/V26__notification_sender_and_total_stock.sql"),
+        new ClassPathResource("db/migration/V27__notification_recipient_lists.sql")).execute(source);
   }
 }
