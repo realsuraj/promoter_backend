@@ -20,7 +20,7 @@ An older pre-Flyway installation must be migrated before startup. Never baseline
 
 ## Start locally
 
-For the existing PostgreSQL service and the shared workspace `.env.local`, follow the [local CMD setup](../LOCAL-DEVELOPMENT.md). It selects the Spring `local` profile.
+The `dev` branch is for local testing and carries no GitHub Actions workflows. Follow the [local CMD setup](LOCAL-DEVELOPMENT.md) for the existing PostgreSQL service and shared workspace `.env.local`.
 
 ```sh
 # Windows PowerShell
