@@ -26,7 +26,7 @@ final class BackupDatabase {
     var tables = new ArrayList<String>();
     try (var query = connection.prepareStatement("""
         SELECT tablename FROM pg_tables
-        WHERE schemaname = ? AND tablename <> 'flyway_schema_history'
+        WHERE schemaname = ? AND tablename NOT IN ('flyway_schema_history', 'uploaded_backup')
         ORDER BY tablename
         """)) {
       query.setString(1, schema);

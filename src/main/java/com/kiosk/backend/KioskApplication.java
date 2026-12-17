@@ -159,7 +159,15 @@ class TokenService {
 
 class AuthFilter extends OncePerRequestFilter {
   private final TokenService tokens; AuthFilter(TokenService t){tokens=t;}
-  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !r.getRequestURI().startsWith("/api/v1/")||r.getRequestURI().matches("/api/v1/auth/(admin/)?(login|refresh|logout)")||r.getMethod().equals("OPTIONS")||("GET".equals(r.getMethod())&&r.getRequestURI().matches("/api/v1/auth/admin/backup-download/[a-f0-9-]{36}"));}
+  @Override protected boolean shouldNotFilter(HttpServletRequest request) {
+    String path = request.getRequestURI();
+    boolean get = "GET".equals(request.getMethod());
+    return !path.startsWith("/api/v1/") || path.matches("/api/v1/auth/(admin/)?(login|refresh|logout)")
+        || "OPTIONS".equals(request.getMethod())
+        || (get && (path.matches("/api/v1/auth/admin/backup-download/[a-f0-9-]{36}")
+            || UploadedBackupController.DOWNLOAD_PATH.equals(path)))
+        || ((get || "POST".equals(request.getMethod())) && UploadedBackupController.PATH.equals(path));
+  }
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}req.setAttribute("principal",p);chain.doFilter(req,res);
