@@ -128,6 +128,18 @@ class TokenService {
     return tokenResponse(principal,Objects.toString(row.get("id")),next);
   }
   synchronized void logout(String value){if(value!=null&&!value.isBlank())db.update("UPDATE auth_sessions SET revoked_at_epoch_ms=? WHERE refresh_token_hash=? AND revoked_at_epoch_ms IS NULL",System.currentTimeMillis(),hash(value));}
+  Principal backupDownloadUser(String refreshToken) {
+    if (refreshToken == null || refreshToken.isBlank())
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Administrator sign-in required.");
+    var users = db.query("""
+        SELECT u.id,u.login,u.role,u.display_name FROM auth_sessions s
+        JOIN authenticated_users u ON u.id=s.user_id
+        WHERE s.refresh_token_hash=? AND s.revoked_at_epoch_ms IS NULL AND s.expires_at_epoch_ms>?
+        """, (row, index) -> new Principal(row.getString("id"), row.getString("login"),
+        row.getString("role"), row.getString("display_name"), null), hash(refreshToken), System.currentTimeMillis());
+    return users.stream().findFirst().orElseThrow(() ->
+        new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Administrator sign-in required."));
+  }
   synchronized void changePassword(Principal p,String current,String next){String currentHash=db.queryForObject("SELECT password_hash FROM app_users WHERE id=? FOR UPDATE",String.class,p.id());if(!encoder.matches(current,currentHash))throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Current password is incorrect");if(next==null||next.length()<8)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"New password must contain at least 8 characters");db.update("UPDATE app_users SET password_hash=? WHERE id=?",encoder.encode(next),p.id());revokeSessions(p.id());}
 
   void revokeSessions(String userId) {
@@ -139,7 +151,7 @@ class TokenService {
 
 class AuthFilter extends OncePerRequestFilter {
   private final TokenService tokens; AuthFilter(TokenService t){tokens=t;}
-  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !r.getRequestURI().startsWith("/api/v1/")||r.getRequestURI().matches("/api/v1/auth/(admin/)?(login|refresh|logout)")||r.getMethod().equals("OPTIONS");}
+  @Override protected boolean shouldNotFilter(HttpServletRequest r){return !r.getRequestURI().startsWith("/api/v1/")||r.getRequestURI().matches("/api/v1/auth/(admin/)?(login|refresh|logout)")||r.getMethod().equals("OPTIONS")||("GET".equals(r.getMethod())&&r.getRequestURI().matches("/api/v1/auth/admin/backup-download/[a-f0-9-]{36}"));}
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}req.setAttribute("principal",p);chain.doFilter(req,res);

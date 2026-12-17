@@ -16,7 +16,7 @@ import java.util.*;
 @Service
 class AuditEvents {
   enum Action { CREATE, UPDATE, DELETE, IMPORT, EXPORT, SIGN_IN, CHANGE_PASSWORD }
-  enum Resource { ADMIN, PRODUCT, INVENTORY, LOCATION, PROMOTER, CATEGORY, SALES, ATTENDANCE, MOBILE_IMPORT, LOGIN_CSV, AUDIT_LOG }
+  enum Resource { ADMIN, PRODUCT, INVENTORY, LOCATION, PROMOTER, CATEGORY, SALES, ATTENDANCE, MOBILE_IMPORT, LOGIN_CSV, AUDIT_LOG, BACKUP }
   enum Outcome { SUCCEEDED, FAILED }
 
   record Change(String field, Object before, Object after) {}
