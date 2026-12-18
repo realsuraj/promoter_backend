@@ -95,6 +95,17 @@ final class BackupService {
     if (current.expiresAt() != null && !current.expiresAt().isAfter(Instant.now())) expire(current.id());
   }
 
+  synchronized void requireIdleForRestore() {
+    if (downloads > 0 || (current != null && current.state() == State.RUNNING))
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "Wait for the current backup or download to finish before restoring.");
+  }
+
+  synchronized void invalidateAfterRestore() {
+    delete(archive);
+    current = null;
+    owner = null;
+  }
+
   private void generate(UUID id, String filename) {
     try {
       generator.write(archive);

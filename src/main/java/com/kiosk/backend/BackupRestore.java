@@ -103,8 +103,8 @@ final class BackupRestore {
     }
   }
 
-  private static void restoreTables(Connection connection, ZipFile zip, Set<String> entries,
-                                    Properties manifest, String schema, String version) throws SQLException, IOException {
+  static java.util.List<String> validateTables(Connection connection, Set<String> entries, String schema, String version)
+      throws SQLException, IOException {
     if (!version.equals(BackupDatabase.version(connection, schema))) {
       throw new IOException("The backup migration version is unavailable in this backend build.");
     }
@@ -114,6 +114,12 @@ final class BackupRestore {
     var actual = new HashSet<>(entries);
     actual.removeIf(name -> !name.startsWith("database/") || MANIFEST.equals(name));
     if (!actual.equals(expected)) throw new IOException("Backup tables do not match the migrated schema.");
+    return tables;
+  }
+
+  static void restoreTables(Connection connection, ZipFile zip, Set<String> entries,
+                            Properties manifest, String schema, String version) throws SQLException, IOException {
+    var tables = validateTables(connection, entries, schema, version);
 
     // Copy all tables in one transaction and validate their foreign keys before committing.
     var foreignKeys = new ArrayList<String>();
@@ -142,8 +148,8 @@ final class BackupRestore {
               + " FROM STDIN WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", csv);
         }
       }
-      if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
       statement.execute("SET CONSTRAINTS ALL IMMEDIATE");
+      if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
       for (String key : foreignKeys) statement.execute(key + " NOT DEFERRABLE");
       for (String sequence : BackupDatabase.sequences(connection, schema).keySet()) {
         long next = Long.parseLong(manifest.getProperty("sequence." + sequence));

@@ -48,7 +48,9 @@ Super admins choose the recipients and enable daily, weekly, or monthly sales re
 
 Download the ZIP from **Administration → Backup**. The Java exporter writes one CSV per application table under `database/`, along with migration and sequence metadata. Promoter photos are stored under `images/`. In production, the export covers the `udi_management` schema. The server signing key and deployment configuration are backed up separately.
 
-Provision a new, empty PostgreSQL database owned by the recovery application role. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to that database. Leave the recovery application stopped during the restore. Run the backend JAR from the release that produced the archive, with an image path that does not exist and whose parent directory is writable:
+For an in-place restore, sign in as Super Admin and open **Backup > Save or restore backup**. Upload the full ZIP, then review the saved filename and select **Restore Backup** only after typing RESTORE. The archive must have the same Flyway version and tables as the target server. The server creates a pre-restore recovery ZIP before replacing records, verifies referenced photos, and clears all sessions after a successful restore. Sign in using the administrator credentials contained in the restored archive. Recovery copies can be downloaded from the backup page. Existing unreferenced photos are retained on disk, and conflicting photo files cause the restore to roll back.
+
+For an isolated recovery, including an archive from an older supported schema version, provision a new, empty PostgreSQL database owned by the recovery application role. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to that database. Leave the recovery application stopped during the restore. Run the backend JAR from the release that produced the archive, with an image path that does not exist and whose parent directory is writable:
 
 ```sh
 java -jar udi-backend.jar restore-backup /secure/udi-backup.zip /srv/udi/recovered-images

@@ -75,7 +75,9 @@ class NotificationJobs {
 
   @Scheduled(cron = "0 */15 * * * *", zone = ZONE)
   void deliver() {
-    deliver(ZonedDateTime.now(IST));
+    if (!BackupRestoreGate.tryBackgroundWork()) return;
+    try { deliver(ZonedDateTime.now(IST)); }
+    finally { BackupRestoreGate.finishBackgroundWork(); }
   }
 
   void deliver(ZonedDateTime now) {

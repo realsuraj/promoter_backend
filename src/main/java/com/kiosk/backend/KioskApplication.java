@@ -165,8 +165,9 @@ class AuthFilter extends OncePerRequestFilter {
     return !path.startsWith("/api/v1/") || path.matches("/api/v1/auth/(admin/)?(login|refresh|logout)")
         || "OPTIONS".equals(request.getMethod())
         || (get && (path.matches("/api/v1/auth/admin/backup-download/[a-f0-9-]{36}")
-            || UploadedBackupController.DOWNLOAD_PATH.equals(path)))
-        || ((get || "POST".equals(request.getMethod())) && UploadedBackupController.PATH.equals(path));
+            || UploadedBackupController.DOWNLOAD_PATH.equals(path) || UploadedBackupController.SAFETY_DOWNLOAD_PATH.equals(path)))
+        || ((get || "POST".equals(request.getMethod())) && UploadedBackupController.PATH.equals(path))
+        || ("POST".equals(request.getMethod()) && UploadedBackupController.RESTORE_PATH.equals(path));
   }
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
