@@ -53,6 +53,11 @@ final class TestDatabaseSchema {
             "ALTER TABLE $1 ADD COLUMN normalized_key VARCHAR(160) GENERATED ALWAYS AS (LOWER($2));\nCREATE UNIQUE INDEX $1_$2_idx");
     new ResourceDatabasePopulator(new ByteArrayResource(schema.getBytes(StandardCharsets.UTF_8))).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__promoter_photos.sql")).execute(source);
+    String movements = new ClassPathResource("db/migration/V30__inventory_reconciliation.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("LOCK TABLE product_location_stock IN SHARE ROW EXCLUSIVE MODE;", "")
+        .replace("clock_timestamp()", "CURRENT_TIMESTAMP");
+    new ResourceDatabasePopulator(new ByteArrayResource(movements.getBytes(StandardCharsets.UTF_8))).execute(source);
+
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V2__remove_unassigned_stock.sql")).execute(source);
     String backOfficeMigration = new ClassPathResource("db/migration/V13__back_office_inventory.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("CHECK (boxes > 0)", "CONSTRAINT back_office_transfers_boxes_check CHECK (boxes > 0)")

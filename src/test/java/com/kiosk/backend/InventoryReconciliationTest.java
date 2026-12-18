@@ -1,0 +1,95 @@
+package com.kiosk.backend;
+
+import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.time.*;
+import java.util.UUID;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.mock;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class InventoryReconciliationTest {
+  private static final Principal OWNER = new Principal("owner", "owner", "SUPER_ADMIN", "Owner", null);
+  private static final Principal MANAGER = new Principal("manager", "manager", "INVENTORY_MANAGER", "Manager", null);
+  private static final Principal PROMOTER = new Principal("staff-account", "staff", "PROMOTER", "Staff", "staff");
+  private static final String REPORT = "/api/v1/admin/inventory-management/reconciliation";
+  private final ZoneId zone = ZoneId.of("Asia/Kolkata");
+  private JdbcTemplate db;
+  private MockMvc mvc;
+  private LocalDate today;
+
+  @BeforeEach void setup() throws Exception {
+    var source = new JdbcDataSource();
+    source.setURL("jdbc:h2:mem:" + UUID.randomUUID() + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
+    TestDatabaseSchema.populate(source);
+    db = new JdbcTemplate(source) {
+      @Override public List<Map<String,Object>> queryForList(String sql, Object... args) {
+        return super.queryForList(sql.replace(" FOR KEY SHARE", " FOR UPDATE"), args);
+      }
+    };
+    // Simulate snapshots from the production PostgreSQL stock-history trigger.
+    db.execute("CREATE TABLE kiosk_stock_history (id BIGINT GENERATED ALWAYS AS IDENTITY,product_id VARCHAR(36),location_id VARCHAR(80),observed_at TIMESTAMP WITH TIME ZONE,balance INTEGER)");
+    db.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk A')");
+    db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP','Staff','kiosk')");
+    db.update("INSERT INTO products(id,sku,name,price,units_per_box) VALUES('pack','PACK','Wafer pack',10,10)");
+    db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('pack','kiosk',100)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes) VALUES('kiosk','pack',5)");
+    today = LocalDate.now(zone);
+    var start = today.atStartOfDay(zone).toOffsetDateTime().plusNanos(1000000);
+    db.update("UPDATE kiosk_inventory_tracking SET started_at=?", start);
+    db.update("INSERT INTO kiosk_inventory_movements(product_id,location_id,occurred_at,kind,delta) VALUES('pack','kiosk',?,'OPENING',100)", start);
+    var audit = mock(AuditEvents.class);
+    mvc = MockMvcBuilders.standaloneSetup(new InventoryReconciliationController(db), new BackOfficeInventoryController(db,audit),
+        new ApiController(db,mock(TokenService.class),new BCryptPasswordEncoder(),new LocationEvidenceService(db),audit)).build();
+  }
+
+  @Test void transferSaleAndPhysicalTallyReconcileTheActualStock() throws Exception {
+    mvc.perform(post("/api/v1/admin/back-office-inventory/transfers").requestAttr("principal",MANAGER)
+        .contentType("application/json").content("""
+            {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"pack","boxes":5,"expectedUnitsPerBox":10}
+            """)).andExpect(status().isOk()).andExpect(jsonPath("$.unitsMoved").value(50));
+    mvc.perform(post("/api/v1/sales").requestAttr("principal",PROMOTER).header("Idempotency-Key","sale-1")
+        .contentType("application/json").content("{\"items\":[{\"productId\":\"pack\",\"quantity\":60}]}"))
+        .andExpect(status().isOk());
+    mvc.perform(get(REPORT).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].opening").value(100))
+        .andExpect(jsonPath("$.rows[0].inward").value(50)).andExpect(jsonPath("$.rows[0].salesOutward").value(60))
+        .andExpect(jsonPath("$.rows[0].expectedClosing").value(90)).andExpect(jsonPath("$.rows[0].systemClosing").value(90));
+    String tally = "{\"locationId\":\"kiosk\",\"quantity\":87,\"expectedStock\":90,\"submissionId\":\"" + UUID.randomUUID() + "\"}";
+    for (int i=0;i<2;i++) mvc.perform(post("/api/v1/admin/products/pack/physical-count").requestAttr("principal",MANAGER)
+        .contentType("application/json").content(tally)).andExpect(status().isOk());
+    assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM kiosk_inventory_movements WHERE kind='COUNT'",Integer.class));
+    mvc.perform(get(REPORT).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(true)).andExpect(jsonPath("$.rows[0].expectedClosing").value(90))
+        .andExpect(jsonPath("$.rows[0].systemClosing").value(87)).andExpect(jsonPath("$.rows[0].tallyAdjustment").value(-3))
+        .andExpect(jsonPath("$.rows[0].latestTally.expected").value(90)).andExpect(jsonPath("$.rows[0].latestTally.physical").value(87))
+        .andExpect(jsonPath("$.rows[0].latestTally.variance").value(-3)).andExpect(jsonPath("$.rows[0].unexplainedDifference").value(0));
+    mvc.perform(get(REPORT).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",MANAGER))
+        .andExpect(status().isForbidden());
+    mvc.perform(get(REPORT).param("date",today.minusDays(1).toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(false));
+  }
+
+  @Test void pastDayUsesOpeningAndClosingHistoryInsteadOfCurrentBalance() throws Exception {
+    var date = today.minusDays(1);
+    var start = date.atStartOfDay(zone).toOffsetDateTime();
+    db.update("UPDATE kiosk_inventory_tracking SET started_at=?",start.minusDays(1));
+    db.update("UPDATE kiosk_inventory_movements SET occurred_at=? WHERE kind='OPENING'",start.minusDays(1));
+    db.update("INSERT INTO kiosk_stock_history(product_id,location_id,observed_at,balance) VALUES('pack','kiosk',?,100),('pack','kiosk',?,85)",start.minusHours(1),start.plusHours(10));
+    db.update("INSERT INTO kiosk_inventory_movements(product_id,location_id,occurred_at,kind,delta) VALUES('pack','kiosk',?,'SALE',-20),('pack','kiosk',?,'SALE_REVERSAL',5)",start.plusHours(2),start.plusHours(5));
+    mvc.perform(get(REPORT).param("date",date.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(false)).andExpect(jsonPath("$.rows[0].opening").value(100))
+        .andExpect(jsonPath("$.rows[0].salesOutward").value(20)).andExpect(jsonPath("$.rows[0].reversals").value(5))
+        .andExpect(jsonPath("$.rows[0].expectedClosing").value(85)).andExpect(jsonPath("$.rows[0].systemClosing").value(85));
+  }
+}

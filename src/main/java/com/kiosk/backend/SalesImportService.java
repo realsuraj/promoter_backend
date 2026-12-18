@@ -102,6 +102,7 @@ class SalesImportService {
         for (var entry : PackContents.stockQuantities(stockItems).entrySet()) {
           if (database.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),saleLocation,entry.getValue())!=1)
             throw invalid("Insufficient stock for " + grant.products().get(entry.getKey()).path("name").asText() + ". No changes were saved.");
+          InventoryMovements.record(database, entry.getKey(), saleLocation, InventoryMovements.Kind.SALE, -entry.getValue());
         }
       }
       String saleId = id();

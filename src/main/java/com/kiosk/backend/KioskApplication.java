@@ -450,6 +450,7 @@ class ApiController {
               INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?)
               ON CONFLICT(product_id,location_id) DO UPDATE SET stock=product_location_stock.stock+EXCLUDED.stock
               """,entry.getKey(),location,entry.getValue());
+          InventoryMovements.record(db, entry.getKey(), location, InventoryMovements.Kind.SALE_REVERSAL, entry.getValue());
           restored.put(entry.getKey(),entry.getValue());
         }
       }
@@ -599,9 +600,45 @@ class ApiController {
           INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,?)
           ON CONFLICT(product_id,location_id) DO UPDATE SET stock=EXCLUDED.stock
           """,id,location,quantity);
+      InventoryMovements.record(db, id, location, InventoryMovements.Kind.ADJUSTMENT, (long) quantity - previous);
     }
     var product = adminProduct(id);
     audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),before,after,Map.of("locationIds",seen));
+    return product;
+  }
+
+  @Transactional @PostMapping("/admin/products/{id}/physical-count")
+  Map<String,Object> recordPhysicalCount(HttpServletRequest request, @PathVariable String id, @RequestBody Map<String,Object> body) {
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
+    String location = Objects.toString(body.get("locationId"), "");
+    int quantity = stockValue(body.get("quantity"));
+    int expected = stockValue(body.get("expectedStock"));
+    String submissionId;
+    try { submissionId = UUID.fromString(Objects.toString(body.get("submissionId"), "")).toString(); }
+    catch (IllegalArgumentException invalid) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Invalid count submission ID."); }
+    one("SELECT id FROM products WHERE id=? FOR UPDATE", id);
+    var previousSubmission = all("SELECT product_id,location_id,expected_count,physical_count,actor_login FROM kiosk_inventory_movements WHERE submission_id=?", submissionId);
+    if (!previousSubmission.isEmpty()) {
+      var saved = previousSubmission.get(0);
+      if (!id.equals(saved.get("product_id")) || !location.equals(saved.get("location_id")) ||
+          !actor.login().equals(saved.get("actor_login")) || !Objects.equals(expected,saved.get("expected_count")) ||
+          !Objects.equals(quantity,saved.get("physical_count")))
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"This count submission ID has already been used.");
+      return adminProduct(id);
+    }
+    var kiosk = one("SELECT name FROM locations WHERE id=? FOR KEY SHARE", location);
+    ProductPricingService.requireAvailableAt(db,id,location);
+    db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING",id,location);
+    int previous = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE", Integer.class,id,location);
+    if (previous != expected)
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"Kiosk stock changed. Refresh inventory and recount.");
+    if (previous != quantity) db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",quantity,id,location);
+    InventoryMovements.count(db,id,location,previous,quantity,actor,submissionId);
+    var product = adminProduct(id);
+    var details = Map.of("location", kiosk.get("name"), "locationId", location, "balance", "KIOSK",
+        "expectedCount", previous, "physicalCount", quantity, "source", "Admin physical count");
+    if (previous == quantity) audit.record(actor,UPDATE,INVENTORY,id,product.get("name").toString(),details);
+    else audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),Map.of("kioskStock",previous),Map.of("kioskStock",quantity),details);
     return product;
   }
 
@@ -640,6 +677,8 @@ class ApiController {
         "SELECT 1 FROM back_office_stock WHERE product_id=? AND boxes>0 LIMIT 1",id,id).isEmpty())
       throw new ResponseStatusException(HttpStatus.CONFLICT,"The product still has back-office stock. Reconcile its stock before deleting it.");
     var stock = all("SELECT location_id AS \"locationId\", stock FROM product_location_stock WHERE product_id=? AND stock>0 ORDER BY location_id FOR UPDATE",id);
+    for (var balance : stock) InventoryMovements.record(db, id, balance.get("locationId").toString(),
+        InventoryMovements.Kind.ADJUSTMENT, -((Number) balance.get("stock")).longValue());
     db.update("DELETE FROM products WHERE id=?",id);
     audit.change(actor,DELETE,PRODUCT,id,product.get("name").toString(),productFields(product),Map.of(),
         stock.isEmpty() ? Map.of() : Map.of("removedStock",stock));

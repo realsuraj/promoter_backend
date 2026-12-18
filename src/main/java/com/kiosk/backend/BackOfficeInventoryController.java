@@ -137,6 +137,7 @@ class BackOfficeInventoryController {
     after.save(db, body.locationId(), body.productId(), before);
     db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
         kioskBefore + units, body.productId(), body.locationId());
+    InventoryMovements.record(db, body.productId(), body.locationId(), InventoryMovements.Kind.INWARD, units);
     int recorded = db.update("""
         INSERT INTO back_office_transfers(request_id,location_id,product_id,boxes,units,loose_units)
         VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING

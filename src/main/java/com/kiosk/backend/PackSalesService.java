@@ -74,6 +74,7 @@ final class PackSalesService {
     for (var entry : PackContents.stockQuantities(resolved).entrySet()) {
       if (db.update("UPDATE product_location_stock SET stock=stock-? WHERE product_id=? AND location_id=? AND stock>=?",entry.getValue(),entry.getKey(),location,entry.getValue())!=1)
         throw new ResponseStatusException(HttpStatus.CONFLICT,"Insufficient stock for " + catalog.get(entry.getKey()).get("name") + " at this kiosk.");
+      InventoryMovements.record(db, entry.getKey(), location, InventoryMovements.Kind.SALE, -entry.getValue());
     }
     String saleId=UUID.randomUUID().toString(), transactionId="SALE-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();
     db.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key,location);
