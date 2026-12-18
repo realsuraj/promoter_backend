@@ -12,7 +12,7 @@ import java.time.*;
 import java.util.*;
 
 @RestController
-@RequestMapping("/api/v1/admin/inventory-management/reconciliation")
+@RequestMapping("/api/v1/admin")
 class InventoryReconciliationController {
   private final JdbcTemplate db;
   private static final ZoneId ZONE = ZoneId.of("Asia/Kolkata");
@@ -25,11 +25,23 @@ class InventoryReconciliationController {
       long unexplainedDifference, Tally latestTally) {}
   record Report(LocalDate date, OffsetDateTime trackingStartedAt, boolean available, boolean partial, List<Row> rows) {}
 
-  @GetMapping
+  @GetMapping("/inventory-management/reconciliation")
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
   Report report(HttpServletRequest request, @RequestParam LocalDate date, @RequestParam String locationId) {
     if (!(request.getAttribute("principal") instanceof Principal actor) || !"SUPER_ADMIN".equals(actor.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Only the super admin can view inventory reconciliation.");
+    return buildReport(date,locationId);
+  }
+
+  @GetMapping("/inventory-dashboard/reconciliation")
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  Report managerReport(HttpServletRequest request, @RequestParam LocalDate date, @RequestParam String locationId) {
+    if (!(request.getAttribute("principal") instanceof Principal actor) || !AccessRoles.isInventoryManager(actor.role()))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Inventory manager access required.");
+    return buildReport(date,locationId);
+  }
+
+  private Report buildReport(LocalDate date, String locationId) {
     var now = OffsetDateTime.now(ZONE);
     if (date.isAfter(now.toLocalDate())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select today or a past date.");
     if (db.queryForObject("SELECT COUNT(*) FROM locations WHERE id=?", Integer.class, locationId) == 0)

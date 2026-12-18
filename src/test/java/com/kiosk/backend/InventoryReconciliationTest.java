@@ -76,6 +76,11 @@ class InventoryReconciliationTest {
         .andExpect(jsonPath("$.rows[0].latestTally.variance").value(-3)).andExpect(jsonPath("$.rows[0].unexplainedDifference").value(0));
     mvc.perform(get(REPORT).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",MANAGER))
         .andExpect(status().isForbidden());
+    String managerReport = "/api/v1/admin/inventory-dashboard/reconciliation";
+    mvc.perform(get(managerReport).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",MANAGER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].latestTally.variance").value(-3));
+    mvc.perform(get(managerReport).param("date",today.toString()).param("locationId","kiosk").requestAttr("principal",PROMOTER))
+        .andExpect(status().isForbidden());
     mvc.perform(get(REPORT).param("date",today.minusDays(1).toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
         .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(false));
   }

@@ -376,6 +376,17 @@ class ApiController {
   @GetMapping("/admin/inventory-management/snapshot")
   Map<String,Object> inventorySnapshot(HttpServletRequest request) {
     require(request,"SUPER_ADMIN");
+    return inventoryBalances();
+  }
+
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/inventory-dashboard/snapshot")
+  Map<String,Object> inventoryDashboardSnapshot(HttpServletRequest request) {
+    requireStaff(request, AccessRoles::isInventoryManager);
+    return inventoryBalances();
+  }
+
+  private Map<String,Object> inventoryBalances() {
     return Map.of("products", adminProducts(null), "locations", all("SELECT id,name FROM locations ORDER BY name"),
         "office", BackOfficeInventoryController.readInventory(db));
   }
