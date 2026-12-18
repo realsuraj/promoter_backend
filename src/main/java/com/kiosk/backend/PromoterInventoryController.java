@@ -180,7 +180,7 @@ class PromoterInventoryController {
   }
 
   private static Principal requireAdmin(HttpServletRequest request) {
-    if (request.getAttribute("principal") instanceof Principal actor && AccessRoles.isAdmin(actor.role())) return actor;
+    if (request.getAttribute("principal") instanceof Principal actor && AccessRoles.isInventoryManager(actor.role())) return actor;
     throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required.");
   }
 

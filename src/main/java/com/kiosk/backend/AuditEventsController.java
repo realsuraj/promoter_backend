@@ -52,12 +52,16 @@ class AuditEventsController {
   @PostMapping("/report-exports")
   @ResponseStatus(HttpStatus.NO_CONTENT)
   void reportExport(HttpServletRequest request, @RequestBody Report body) {
-    if (!(request.getAttribute("principal") instanceof Principal actor) || !AccessRoles.isAdmin(actor.role()))
+    if (!(request.getAttribute("principal") instanceof Principal actor) || !AccessRoles.isStaff(actor.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required.");
     String filename = safeFilename(body.filename());
     if (body.resource() == null || !CLIENT_REPORTS.contains(body.resource()) || filename.isBlank()
         || body.rows() == null || body.rows() < 0)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid report export.");
+    if (!AccessRoles.isAdmin(actor.role()) && !(AccessRoles.PROMOTER_MANAGER.equals(actor.role()) &&
+        Set.of(Resource.PROMOTER, Resource.ATTENDANCE).contains(body.resource())) &&
+        !(AccessRoles.INVENTORY_MANAGER.equals(actor.role()) && body.resource() == Resource.PRODUCT))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role.");
     var filters = new LinkedHashMap<String, String>();
     if (body.filters() != null) body.filters().forEach((key, value) -> {
       if (!REPORT_FILTERS.contains(key) || value == null || value.length() > 200 || value.indexOf(0) >= 0)

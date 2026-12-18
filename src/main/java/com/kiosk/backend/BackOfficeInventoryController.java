@@ -177,7 +177,7 @@ class BackOfficeInventoryController {
   }
 
   private static Principal requireAdmin(HttpServletRequest request) {
-    if (request.getAttribute("principal") instanceof Principal user && AccessRoles.isAdmin(user.role())) return user;
+    if (request.getAttribute("principal") instanceof Principal user && AccessRoles.isInventoryManager(user.role())) return user;
     throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
   }
 
