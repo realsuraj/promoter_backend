@@ -8,6 +8,10 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.time.OffsetDateTime;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
@@ -45,6 +49,35 @@ class AuditEventsController {
   @PostMapping("/audit-events/export")
   Map<String, Object> export(HttpServletRequest request, HttpServletResponse response, @RequestBody Filter filter) {
     return events.export(superAdmin(request,response), filter);
+  }
+
+  private record InventoryPeriod(OffsetDateTime from, OffsetDateTime to, OffsetDateTime previousFrom) {}
+
+  private static InventoryPeriod inventoryPeriod(LocalDate from, LocalDate to) {
+    long days = ChronoUnit.DAYS.between(from, to) + 1;
+    if (days < 1 || days > 92)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose an inventory period of up to 92 days.");
+    var zone = ZoneId.of("Asia/Kolkata");
+    return new InventoryPeriod(from.atStartOfDay(zone).toOffsetDateTime(), to.plusDays(1).atStartOfDay(zone).toOffsetDateTime(),
+        from.minusDays(days).atStartOfDay(zone).toOffsetDateTime());
+  }
+
+  @GetMapping("/inventory-management/activity")
+  List<InventoryActivity> inventoryActivity(HttpServletRequest request, HttpServletResponse response,
+      @RequestParam LocalDate from, @RequestParam LocalDate to) {
+    superAdmin(request, response);
+    var period = inventoryPeriod(from, to);
+    return events.inventoryActivity(period.from(), period.to(), period.previousFrom());
+  }
+
+  @GetMapping("/inventory-management/events")
+  Page inventoryEvents(HttpServletRequest request, HttpServletResponse response, @RequestParam LocalDate from,
+      @RequestParam LocalDate to, @RequestParam(required = false) String actorId,
+      @RequestParam(required = false) String productId, @RequestParam(required = false) Long before,
+      @RequestParam(defaultValue = "50") int limit) {
+    superAdmin(request, response);
+    var period = inventoryPeriod(from, to);
+    return events.inventoryPage(period.from(), period.to(), actorId, productId, before, limit);
   }
 
   record Report(Resource resource, String filename, Integer rows, Map<String, String> filters) {}

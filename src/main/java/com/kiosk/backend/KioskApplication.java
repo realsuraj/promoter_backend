@@ -372,6 +372,14 @@ class ApiController {
     return products;
   }
 
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/inventory-management/snapshot")
+  Map<String,Object> inventorySnapshot(HttpServletRequest request) {
+    require(request,"SUPER_ADMIN");
+    return Map.of("products", adminProducts(null), "locations", all("SELECT id,name FROM locations ORDER BY name"),
+        "office", BackOfficeInventoryController.readInventory(db));
+  }
+
   @GetMapping("/admin/products")
   List<Map<String,Object>> productsForAdmin(HttpServletRequest request) {
     requireStaff(request, AccessRoles::isStaff);

@@ -101,6 +101,62 @@ class AuditEvents {
     return new Page(rows.subList(0, limit), rows.get(limit - 1).id());
   }
 
+  record InventoryActivity(String actorId, String actorName, String actorLogin, String actorRole,
+      long changes, long previousChanges, long transfers, long unitsSent, long previousTransfers, long previousUnitsSent,
+      long promoterCounts, long catalogChanges) {}
+
+  private static final String INVENTORY_SCOPE = " resource IN ('INVENTORY','PRODUCT','CATEGORY') AND outcome='SUCCEEDED' AND action IN ('CREATE','UPDATE','DELETE')";
+
+  List<InventoryActivity> inventoryActivity(OffsetDateTime from, OffsetDateTime to, OffsetDateTime previousFrom) {
+    class Totals {
+      Event actor;
+      long changes, previous, transfers, units, previousTransfers, previousUnits, counts, catalog;
+    }
+    var actors = new LinkedHashMap<String, Totals>();
+    String sql = "SELECT " + SUMMARY + ", CAST(payload AS TEXT) AS details FROM audit_events WHERE" + INVENTORY_SCOPE
+        + " AND occurred_at >= ? AND occurred_at < ? ORDER BY id DESC";
+    try (var rows = db.queryForStream(sql, (rs, index) -> event(rs, true), previousFrom, to)) {
+      rows.forEach(entry -> {
+        var totals = actors.computeIfAbsent(entry.actorId(), id -> new Totals());
+        if (totals.actor == null) totals.actor = entry;
+        var details = entry.payload().path("details");
+        if (OffsetDateTime.parse(entry.occurredAt()).isBefore(from)) {
+          totals.previous++;
+          if (details.has("unitsSent")) {
+            totals.previousTransfers++;
+            totals.previousUnits += details.path("unitsSent").asLong();
+          }
+          return;
+        }
+        totals.changes++;
+        if (!"INVENTORY".equals(entry.resource())) totals.catalog++;
+        if (details.has("unitsSent")) {
+          totals.transfers++;
+          totals.units += details.path("unitsSent").asLong();
+        }
+        if ("PROMOTER".equals(entry.actorRole()) && details.has("balance")) totals.counts++;
+      });
+    }
+    return actors.values().stream().map(t -> new InventoryActivity(t.actor.actorId(), t.actor.actorName(),
+        t.actor.actorLogin(), t.actor.actorRole(), t.changes, t.previous, t.transfers, t.units, t.previousTransfers, t.previousUnits, t.counts, t.catalog))
+        .sorted(Comparator.comparingLong(InventoryActivity::changes).reversed().thenComparing(InventoryActivity::actorName)).toList();
+  }
+
+  Page inventoryPage(OffsetDateTime from, OffsetDateTime to, String actorId, String productId, Long before, int limit) {
+    if (limit < 1 || limit > 100 || (before != null && before < 1))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid event page.");
+    var sql = new StringBuilder("SELECT ").append(SUMMARY).append(", CAST(payload AS TEXT) AS details FROM audit_events WHERE")
+        .append(INVENTORY_SCOPE).append(" AND occurred_at >= ? AND occurred_at < ?");
+    var args = new ArrayList<Object>(List.of(from, to));
+    condition(sql, args, " AND actor_id=?", actorId);
+    condition(sql, args, " AND record_id=? AND resource IN ('INVENTORY','PRODUCT')", productId);
+    condition(sql, args, " AND id < ?", before);
+    sql.append(" ORDER BY id DESC LIMIT ?");
+    args.add(limit + 1);
+    var rows = db.query(sql.toString(), (rs, index) -> event(rs, true), args.toArray());
+    return rows.size() <= limit ? new Page(rows, null) : new Page(rows.subList(0, limit), rows.get(limit - 1).id());
+  }
+
   Event detail(long id) {
     return db.query("SELECT " + SUMMARY + ", CAST(payload AS TEXT) AS details FROM audit_events WHERE id=?",
         (rs, index) -> event(rs, true), id).stream().findFirst()

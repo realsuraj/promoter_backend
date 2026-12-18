@@ -148,7 +148,7 @@ class AdminManagementTest {
           .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value(role));
       String auth = bearer(login);
       boolean promoter = role.equals("PROMOTER_MANAGER");
-      for (String route : new String[]{"admins", "sales", promoter ? "categories" : "promoters", promoter ? "kiosk-stock-history?productId=missing&locationId=missing&from=2026-12-01&to=2026-12-02" : "attendance"})
+      for (String route : new String[]{"admins", "sales", "inventory-management/snapshot", promoter ? "categories" : "promoters", promoter ? "kiosk-stock-history?productId=missing&locationId=missing&from=2026-12-01&to=2026-12-02" : "attendance"})
         mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isForbidden());
       for (String route : new String[]{"products", "locations", promoter ? "promoters" : "categories"})
         mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isOk());
@@ -158,6 +158,9 @@ class AdminManagementTest {
     }
     mvc.perform(get("/api/v1/admin/admins").header("Authorization", owner))
         .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(4));
+    mvc.perform(get("/api/v1/admin/inventory-management/snapshot").header("Authorization", owner))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.office.stocks").isArray())
+        .andExpect(jsonPath("$.products").isArray());
   }
 
   @Test void existingSessionRefreshesIntoNewRoleAndRejectsStalePrivileges() {
