@@ -53,16 +53,16 @@ class UploadedBackup {
 
   @Transactional
   public void update(Principal actor, MultipartFile file) throws IOException {
-    if (file.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a kiosk backup ZIP.");
+    if (file.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a UDI backup ZIP.");
     if (file.getSize() > MAX_ARCHIVE_BYTES) {
       throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "Choose a backup ZIP of 20 MB or less.");
     }
     String filename = AuditEvents.safeFilename(file.getOriginalFilename());
     if (!filename.toLowerCase(Locale.ROOT).endsWith(".zip")) {
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a kiosk backup ZIP.");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Choose a UDI backup ZIP.");
     }
 
-    var staged = Files.createTempFile("kiosk-uploaded-backup-", ".zip");
+    var staged = Files.createTempFile("udi-uploaded-backup-", ".zip");
     byte[] bytes;
     try {
       file.transferTo(staged);

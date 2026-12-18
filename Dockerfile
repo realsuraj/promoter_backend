@@ -7,15 +7,15 @@ RUN --mount=type=cache,target=/root/.m2 mvn -s .mvn/ci-settings.xml -B -ntp pack
 
 FROM debian:trixie-slim
 WORKDIR /app
-ENV PROMOTER_IMAGES_DIR=/var/lib/kiosk/images
-ENV JWT_SECRET_FILE=/var/lib/kiosk/state/jwt-secret
-ENV KIOSK_WEB_BACKUP_DIR=/var/lib/kiosk/state/web-backup
-COPY --from=build /src/target/kiosk-backend-1.0.0.jar /app/kiosk-backend.jar
+ENV PROMOTER_IMAGES_DIR=/var/lib/udi/images
+ENV JWT_SECRET_FILE=/var/lib/udi/state/jwt-secret
+ENV KIOSK_WEB_BACKUP_DIR=/var/lib/udi/state/web-backup
+COPY --from=build /src/target/kiosk-backend-1.0.0.jar /app/udi-backend.jar
 RUN apt-get update \
     && apt-get install -y --no-install-recommends curl openjdk-21-jre-headless postgresql-client-17 \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /var/lib/kiosk/images /var/lib/kiosk/state \
-    && chown 10001:10001 /var/lib/kiosk/images /var/lib/kiosk/state
+    && mkdir -p /var/lib/udi/images /var/lib/udi/state \
+    && chown 10001:10001 /var/lib/udi/images /var/lib/udi/state
 USER 10001:10001
 EXPOSE 8080
-ENTRYPOINT ["java", "-Djava.awt.headless=true", "-jar", "/app/kiosk-backend.jar"]
+ENTRYPOINT ["java", "-Djava.awt.headless=true", "-jar", "/app/udi-backend.jar"]

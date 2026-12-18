@@ -25,21 +25,21 @@ jobs:
         run: docker run --rm -v "$PWD:/workspace" -w /workspace maven:3.9-eclipse-temurin-17 mvn -s .mvn/ci-settings.xml -B -ntp test
       - name: Validate deployment configuration
         env:
-          KIOSK_IMAGE: kiosk-backend:check
-          KIOSK_DB_NAME: validation
-          KIOSK_DB_USER: validation
-          KIOSK_DB_PASSWORD: validation-only
-          KIOSK_IMAGES_DIR: /srv/promotermanagement/images
-          KIOSK_BACKUP_DIR: /srv/promotermanagement/backups
+          UDI_IMAGE: udi-backend:check
+          UDI_DB_NAME: validation
+          UDI_DB_USER: validation
+          UDI_DB_PASSWORD: validation-only
+          UDI_IMAGES_DIR: /srv/udi/images
+          UDI_BACKUP_DIR: /srv/udi/backups
         run: |
           bash -n deploy/apply-release.sh
           sh -n deploy/backup.sh
           docker compose -f deploy/compose.yaml config --quiet
       - name: Build container
-        run: docker build -t kiosk-check:${{ github.sha }} .
+        run: docker build -t udi-check:${{ github.sha }} .
 
   publish:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && vars.KIOSK_AUTO_DEPLOY == 'true'))
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && vars.UDI_AUTO_DEPLOY == 'true'))
     needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -80,9 +80,9 @@ jobs:
       packages: read
     environment:
       name: production
-      url: https://backenduidadmin.resolvepro.in/healthz
+      url: https://backenduidadmin.udiservice.com/healthz
     concurrency:
-      group: resolvepro-backend-production
+      group: udi-backend-production
       cancel-in-progress: false
     steps:
       - name: Deploy the published image over SSH

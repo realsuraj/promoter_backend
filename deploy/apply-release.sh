@@ -10,7 +10,7 @@ read -r registry_token
 [[ "$sequence" =~ ^[0-9]+-[0-9]+$ && "$registry_user" =~ ^[a-zA-Z0-9_-]+$ ]]
 [[ -n "$registry_token" ]]
 
-root=/opt/resolvepro/backend
+root=/opt/udi/backend
 cd "$root"
 exec 9>.deploy.lock
 flock -w 300 9
@@ -20,7 +20,7 @@ mkdir -p releases
 mkdir "$release"
 install -m 0644 compose.yaml backup.sh "$release/"
 printf '%s\n' "$image" > "$release/image"
-export KIOSK_IMAGE="$image"
+export UDI_IMAGE="$image"
 
 export DOCKER_CONFIG
 DOCKER_CONFIG=$(mktemp -d)
@@ -29,10 +29,10 @@ trap 'rm -rf -- "$DOCKER_CONFIG"; if [[ -n "$record" ]]; then rm -f -- "$record"
 printf '%s' "$registry_token" | docker login ghcr.io -u "$registry_user" --password-stdin
 unset registry_token
 
-compose=(docker compose --project-name resolvepro-kiosk-backend --env-file "$root/runtime.env" -f "$root/$release/compose.yaml")
+compose=(docker compose --project-name udi-backend --env-file "$root/runtime.env" -f "$root/$release/compose.yaml")
 "${compose[@]}" config --quiet
 "${compose[@]}" pull
-"${compose[@]}" run --rm --no-deps backup --once
+"${compose[@]}" run --rm --no-deps udi-backup --once
 "${compose[@]}" up -d --no-build --wait --wait-timeout 300
 
 record=$(mktemp .current.XXXXXX)

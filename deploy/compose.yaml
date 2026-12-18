@@ -1,6 +1,7 @@
 services:
-  backend:
-    image: ${KIOSK_IMAGE:?Set the backend release image}
+  udi-backend:
+    container_name: udi-backend
+    image: ${UDI_IMAGE:?Set the backend release image}
     ports:
       - '127.0.0.1:18444:8080'
     restart: unless-stopped
@@ -11,30 +12,35 @@ services:
     logging:
       driver: local
     stop_grace_period: 45s
-    networks: [edge]
+    networks:
+      edge:
+        aliases: [backend]
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     environment:
-      DATABASE_URL: jdbc:postgresql://${KIOSK_DB_HOST:-host.docker.internal}:${KIOSK_DB_PORT:-5432}/${KIOSK_DB_NAME:?Select the existing database}?currentSchema=kiosk_management
-      DATABASE_USER: ${KIOSK_DB_USER:?Set the Kiosk role}
-      DATABASE_PASSWORD: ${KIOSK_DB_PASSWORD:?Set the Kiosk role password}
-      SPRING_FLYWAY_DEFAULTSCHEMA: kiosk_management
+      DATABASE_URL: jdbc:postgresql://${UDI_DB_HOST:-host.docker.internal}:${UDI_DB_PORT:-5432}/${UDI_DB_NAME:?Select the existing database}?currentSchema=udi_management
+      DATABASE_USER: ${UDI_DB_USER:?Set the UDI database role}
+      DATABASE_PASSWORD: ${UDI_DB_PASSWORD:?Set the UDI database role password}
+      SPRING_FLYWAY_DEFAULTSCHEMA: udi_management
       SPRING_FLYWAY_CREATESCHEMAS: 'false'
-      ADMIN_USERNAME: ${KIOSK_ADMIN_USERNAME:-}
-      ADMIN_PASSWORD: ${KIOSK_ADMIN_PASSWORD:-}
-      JWT_SECRET: ${KIOSK_JWT_SECRET:-}
-      KIOSK_SMTP_HOST: ${KIOSK_SMTP_HOST:-}
-      KIOSK_SMTP_PORT: ${KIOSK_SMTP_PORT:-587}
-      KIOSK_SMTP_FROM: ${KIOSK_SMTP_FROM:-}
-      KIOSK_SMTP_USERNAME: ${KIOSK_SMTP_USERNAME:-}
-      KIOSK_SMTP_PASSWORD: ${KIOSK_SMTP_PASSWORD:-}
-      KIOSK_SMTP_IMPLICIT_TLS: ${KIOSK_SMTP_IMPLICIT_TLS:-false}
+      ADMIN_USERNAME: ${UDI_ADMIN_USERNAME:-}
+      ADMIN_PASSWORD: ${UDI_ADMIN_PASSWORD:-}
+      JWT_SECRET: ${UDI_JWT_SECRET:-}
+      KIOSK_SMTP_HOST: ${UDI_SMTP_HOST:-}
+      KIOSK_SMTP_PORT: ${UDI_SMTP_PORT:-587}
+      KIOSK_SMTP_FROM: ${UDI_SMTP_FROM:-}
+      KIOSK_SMTP_USERNAME: ${UDI_SMTP_USERNAME:-}
+      KIOSK_SMTP_PASSWORD: ${UDI_SMTP_PASSWORD:-}
+      KIOSK_SMTP_IMPLICIT_TLS: ${UDI_SMTP_IMPLICIT_TLS:-false}
+      PROMOTER_IMAGES_DIR: /var/lib/udi/images
+      JWT_SECRET_FILE: /var/lib/udi/state/jwt-secret
+      KIOSK_WEB_BACKUP_DIR: /var/lib/udi/state/web-backup
       SERVER_FORWARD_HEADERS_STRATEGY: framework
     volumes:
-      - kiosk-state:/var/lib/kiosk/state
+      - udi-state:/var/lib/udi/state
       - type: bind
-        source: ${KIOSK_IMAGES_DIR:?Set the promoter photos directory}
-        target: /var/lib/kiosk/images
+        source: ${UDI_IMAGES_DIR:?Set the promoter photos directory}
+        target: /var/lib/udi/images
         bind:
           create_host_path: false
     healthcheck:
@@ -44,7 +50,8 @@ services:
       retries: 4
       start_period: 60s
 
-  backup:
+  udi-backup:
+    container_name: udi-backup
     image: postgres:16-bookworm
     restart: unless-stopped
     user: '10001:10001'
@@ -54,27 +61,27 @@ services:
     security_opt: [no-new-privileges:true]
     logging:
       driver: local
-    entrypoint: [/bin/sh, /opt/kiosk/backup.sh]
+    entrypoint: [/bin/sh, /opt/udi/backup.sh]
     networks: [edge]
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     environment:
-      PGHOST: ${KIOSK_DB_HOST:-host.docker.internal}
-      PGPORT: ${KIOSK_DB_PORT:-5432}
-      PGDATABASE: ${KIOSK_DB_NAME:?Select the existing database}
-      PGUSER: ${KIOSK_DB_USER:?Set the Kiosk role}
-      PGPASSWORD: ${KIOSK_DB_PASSWORD:?Set the Kiosk role password}
+      PGHOST: ${UDI_DB_HOST:-host.docker.internal}
+      PGPORT: ${UDI_DB_PORT:-5432}
+      PGDATABASE: ${UDI_DB_NAME:?Select the existing database}
+      PGUSER: ${UDI_DB_USER:?Set the UDI database role}
+      PGPASSWORD: ${UDI_DB_PASSWORD:?Set the UDI database role password}
       PGCONNECT_TIMEOUT: '10'
-      BACKUP_RETENTION_DAYS: ${KIOSK_BACKUP_RETENTION_DAYS:-7}
+      BACKUP_RETENTION_DAYS: ${UDI_BACKUP_RETENTION_DAYS:-7}
     volumes:
-      - ./backup.sh:/opt/kiosk/backup.sh:ro
+      - ./backup.sh:/opt/udi/backup.sh:ro
       - type: bind
-        source: ${KIOSK_BACKUP_DIR:?Set the Kiosk backup directory}
+        source: ${UDI_BACKUP_DIR:?Set the Kiosk backup directory}
         target: /backups
         bind:
           create_host_path: false
     healthcheck:
-      test: [CMD-SHELL, 'test -n "$$(find /backups -maxdepth 1 -type f -name "kiosk-*.dump" -mmin -125 -print -quit)"']
+      test: [CMD-SHELL, 'test -n "$$(find /backups -maxdepth 1 -type f -name "udi-*.dump" -mmin -125 -print -quit)"']
       interval: 5m
       timeout: 5s
       retries: 2
@@ -83,9 +90,9 @@ services:
 networks:
   edge:
     external: true
-    name: resolvepro-kiosk-edge
+    name: udi-edge
 
 volumes:
-  kiosk-state:
+  udi-state:
     external: true
-    name: kiosk-backend-state
+    name: udi-backend-state

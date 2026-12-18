@@ -72,7 +72,7 @@ final class BackupService {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Backup storage is unavailable.");
     }
     UUID id = UUID.randomUUID();
-    String filename = "kiosk-backup-" + TIMESTAMP.format(Instant.now()) + ".zip";
+    String filename = "udi-backup-" + TIMESTAMP.format(Instant.now()) + ".zip";
     owner = userId;
     current = new Status(id, State.RUNNING, filename, null);
     worker.execute(() -> generate(id, filename));

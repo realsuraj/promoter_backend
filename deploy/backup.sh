@@ -9,17 +9,17 @@ case "$retention" in
 esac
 
 backup() (
-  archive="$backup_dir/kiosk-$(date -u +%Y%m%dT%H%M%SZ).dump"
-  partial=$(mktemp "$backup_dir/.kiosk-XXXXXX") || exit 1
+  archive="$backup_dir/udi-$(date -u +%Y%m%dT%H%M%SZ).dump"
+  partial=$(mktemp "$backup_dir/.udi-XXXXXX") || exit 1
   trap 'rm -f -- "$partial"' EXIT
-  pg_dump --schema=kiosk_management --strict-names --format=custom --no-password --lock-wait-timeout=30s --file="$partial" || exit 1
+  pg_dump --schema=udi_management --strict-names --format=custom --no-password --lock-wait-timeout=30s --file="$partial" || exit 1
   pg_restore --exit-on-error --file=- "$partial" > /dev/null || exit 1
   mv -T -- "$partial" "$archive" || exit 1
   echo "PostgreSQL backup saved to $archive"
-  find "$backup_dir" -maxdepth 1 -type f -name 'kiosk-????????T??????Z.dump' \
+  find "$backup_dir" -maxdepth 1 -type f -name 'udi-????????T??????Z.dump' \
     -mmin "+$((retention * 1440))" -delete || echo 'Could not prune old backups.' >&2
   # Remove incomplete files left by a host crash.
-  find "$backup_dir" -maxdepth 1 -type f -name '.kiosk-*' -mmin +1440 -delete || true
+  find "$backup_dir" -maxdepth 1 -type f -name '.udi-*' -mmin +1440 -delete || true
 )
 
 if [ "${1:-}" = '--once' ]; then
