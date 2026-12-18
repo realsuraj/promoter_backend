@@ -52,7 +52,10 @@ final class TestDatabaseSchema {
         .replaceAll("CREATE UNIQUE INDEX (locations|app_users|product_categories)_(name|login)_idx",
             "ALTER TABLE $1 ADD COLUMN normalized_key VARCHAR(160) GENERATED ALWAYS AS (LOWER($2));\nCREATE UNIQUE INDEX $1_$2_idx");
     new ResourceDatabasePopulator(new ByteArrayResource(schema.getBytes(StandardCharsets.UTF_8))).execute(source);
-    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V20__promoter_photos.sql")).execute(source);
+    String photos = new ClassPathResource("db/migration/V20__promoter_photos.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("CHECK (kind IN", "CONSTRAINT promoter_photos_kind_check CHECK (kind IN");
+    new ResourceDatabasePopulator(new ByteArrayResource(photos.getBytes(StandardCharsets.UTF_8)),
+        new ClassPathResource("db/migration/V33__punch_in_photos.sql")).execute(source);
     String movements = new ClassPathResource("db/migration/V30__inventory_reconciliation.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("LOCK TABLE product_location_stock IN SHARE ROW EXCLUSIVE MODE;", "")
         .replace("clock_timestamp()", "CURRENT_TIMESTAMP");

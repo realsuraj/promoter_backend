@@ -1,0 +1,851 @@
+Project kiosk_management {
+  database_type: 'PostgreSQL'
+  Note: 'Kiosk Management schema through migration V35. Orange connectors show application relationships. Standard connectors show PostgreSQL foreign keys.'
+}
+
+// Diagram source for dbdiagram.io. Orange logical references and view boxes are for visualization.
+// Use the original migrations to recreate PostgreSQL objects, policies and triggers.
+
+// Accounts and access
+
+Table app_users {
+  id varchar(36) [pk]
+  login varchar(120) [not null]
+  password_hash varchar(100) [not null]
+  role varchar(20) [not null]
+  display_name varchar(160) [not null]
+  promoter_id varchar(36)
+
+  indexes {
+    (id, role) [unique, name: 'app_users_id_role_key']
+    promoter_id [unique, name: 'app_users_promoter_id_key']
+    (`lower(login::text)`) [unique, name: 'app_users_login_idx']
+  }
+
+  checks {
+    `((((role)::text = ANY ((ARRAY['ADMIN'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[])) AND (promoter_id IS NULL)) OR (((role)::text = 'PROMOTER'::text) AND (promoter_id IS NOT NULL)))` [name: 'app_users_check']
+    `(TRIM(BOTH FROM login) <> ''::text)` [name: 'app_users_login_check']
+  }
+}
+
+Table super_admins {
+  user_id varchar(36) [pk]
+  account_role varchar(20) [not null, default: `'ADMIN'::character varying`]
+  singleton smallint [not null, default: 1]
+  granted_at timestamp(3) [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    singleton [unique, name: 'super_admins_singleton_key']
+  }
+
+  checks {
+    `((account_role)::text = 'ADMIN'::text)` [name: 'super_admins_account_role_check']
+    `(singleton = 1)` [name: 'super_admins_singleton_check']
+  }
+}
+
+Table auth_sessions {
+  id varchar(36) [pk]
+  user_id varchar(36) [not null]
+  refresh_token_hash varchar(64) [not null]
+  expires_at_epoch_ms bigint [not null]
+  revoked_at_epoch_ms bigint
+
+  indexes {
+    refresh_token_hash [unique, name: 'auth_sessions_refresh_token_hash_key']
+    user_id [name: 'auth_sessions_user_idx']
+  }
+}
+
+Table authenticated_users {
+  id varchar(36)
+  login varchar(120)
+  password_hash varchar(100)
+  display_name varchar(160)
+  promoter_id varchar(36)
+  role varchar
+
+  Note: 'PostgreSQL view built from app_users and super_admins.'
+}
+
+Table audit_events {
+  id bigint [pk, increment]
+  occurred_at timestamptz [not null, default: `CURRENT_TIMESTAMP`]
+  actor_id varchar(36) [not null]
+  actor_login varchar(120) [not null]
+  actor_name varchar(160) [not null]
+  actor_role varchar(20) [not null]
+  action varchar(32) [not null]
+  resource varchar(32) [not null]
+  record_id varchar(120)
+  record_label varchar(200)
+  outcome varchar(16) [not null]
+  payload jsonb [not null]
+  inventory_submission_id varchar(36)
+
+  indexes {
+    (actor_id, id [desc]) [name: 'audit_events_actor_idx']
+    (actor_id, inventory_submission_id) [unique, name: 'audit_events_inventory_submission_idx']
+    (resource, id [desc]) [name: 'audit_events_resource_idx']
+    (occurred_at [desc], id [desc]) [name: 'audit_events_time_idx']
+  }
+
+  checks {
+    `((actor_role)::text = ANY ((ARRAY['ADMIN'::character varying, 'SUPER_ADMIN'::character varying, 'PROMOTER'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[]))` [name: 'audit_events_actor_role_check']
+    `((outcome)::text = ANY ((ARRAY['SUCCEEDED'::character varying, 'FAILED'::character varying])::text[]))` [name: 'audit_events_outcome_check']
+  }
+
+  Note: 'Historical audit records. The meaning of record_id depends on resource. inventory_submission_id is used for promoter submission deduplication.'
+}
+
+
+// Kiosks, promoters and attendance
+
+Table back_offices {
+  id varchar(36) [pk]
+  name varchar(160) [not null]
+
+  indexes {
+    (`lower(name::text)`) [unique, name: 'back_offices_name_idx']
+  }
+
+  checks {
+    `(TRIM(BOTH FROM name) <> ''::text)` [name: 'back_offices_name_check']
+  }
+}
+
+Table locations {
+  id varchar(80) [pk]
+  name varchar(160) [not null]
+  back_office_id varchar(36)
+
+  indexes {
+    (`lower(name::text)`) [unique, name: 'locations_name_idx']
+  }
+
+  checks {
+    `(TRIM(BOTH FROM name) <> ''::text)` [name: 'locations_name_check']
+    `((id)::text <> '__unassigned__'::text)` [name: 'locations_physical_kiosk_check']
+  }
+}
+
+Table promoters {
+  id varchar(36) [pk]
+  employee_code varchar(80) [not null]
+  name varchar(160) [not null]
+  mobile varchar(40)
+  email varchar(160)
+  location_id varchar(80)
+  target_hours integer [not null, default: 8]
+  status varchar(30) [not null, default: `'Active'::character varying`]
+  latitude numeric(9,6)
+  longitude numeric(9,6)
+  geofence_radius_meters numeric(8,2) [not null, default: 10]
+  shift_starts_at time [not null, default: `'09:00:00'::time without time zone`]
+  shift_ends_at time [not null, default: `'17:00:00'::time without time zone`]
+  shift_timezone varchar(80) [not null, default: `'Asia/Kolkata'::character varying`]
+  presence_interval_minutes integer [not null, default: 15]
+
+  indexes {
+    employee_code [unique, name: 'promoters_employee_code_key']
+    location_id [name: 'promoters_location_idx']
+  }
+
+  checks {
+    `(TRIM(BOTH FROM employee_code) <> ''::text)` [name: 'promoters_employee_code_check']
+    `((geofence_radius_meters >= (1)::numeric) AND (geofence_radius_meters <= (10000)::numeric))` [name: 'promoters_geofence_radius_meters_check']
+    `((latitude >= ('-90'::integer)::numeric) AND (latitude <= (90)::numeric))` [name: 'promoters_latitude_check']
+    `((location_id)::text <> '__unassigned__'::text)` [name: 'promoters_location_id_check']
+    `((longitude >= ('-180'::integer)::numeric) AND (longitude <= (180)::numeric))` [name: 'promoters_longitude_check']
+    `(TRIM(BOTH FROM name) <> ''::text)` [name: 'promoters_name_check']
+    `(presence_interval_minutes = ANY (ARRAY[1, 5, 10, 15, 30]))` [name: 'promoters_presence_interval_minutes_check']
+    `((status)::text = ANY ((ARRAY['Active'::character varying, 'Inactive'::character varying])::text[]))` [name: 'promoters_status_check']
+    `((target_hours >= 1) AND (target_hours <= 24))` [name: 'promoters_target_hours_check']
+  }
+}
+
+Table promoter_details {
+  id varchar(36)
+  employee_code varchar(80)
+  name varchar(160)
+  mobile varchar(40)
+  email varchar(160)
+  location_id varchar(80)
+  target_hours integer
+  status varchar(30)
+  latitude numeric(9,6)
+  longitude numeric(9,6)
+  geofence_radius_meters numeric(8,2)
+  shift_starts_at time
+  shift_ends_at time
+  shift_timezone varchar(80)
+  location varchar(160)
+  presence_interval_minutes integer
+
+  Note: 'PostgreSQL view built from promoters and locations.'
+}
+
+Table promoter_coordinate_requests {
+  id varchar(36) [pk]
+  promoter_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+  latitude numeric(9,6) [not null]
+  longitude numeric(9,6) [not null]
+  accuracy_meters "double precision" [not null]
+  captured_at timestamptz [not null]
+  submitted_at timestamptz [not null, default: `CURRENT_TIMESTAMP`]
+  status varchar(12) [not null]
+  reviewed_at timestamptz
+  reviewed_by varchar(36)
+
+  indexes {
+    (promoter_id, location_id, submitted_at [desc], id [desc]) [name: 'promoter_coordinate_requests_latest_idx']
+  }
+
+  checks {
+    `((accuracy_meters > (0)::double precision) AND (accuracy_meters <= (100)::double precision))` [name: 'promoter_coordinate_requests_accuracy_meters_check']
+    `((latitude >= ('-90'::integer)::numeric) AND (latitude <= (90)::numeric))` [name: 'promoter_coordinate_requests_latitude_check']
+    `((longitude >= ('-180'::integer)::numeric) AND (longitude <= (180)::numeric))` [name: 'promoter_coordinate_requests_longitude_check']
+    `((status)::text = ANY ((ARRAY['PENDING'::character varying, 'APPROVED'::character varying, 'REJECTED'::character varying, 'CANCELLED'::character varying])::text[]))` [name: 'promoter_coordinate_requests_status_check']
+  }
+}
+
+Table promoter_photos {
+  id varchar(36) [pk]
+  promoter_id varchar(36) [not null]
+  upload_id varchar(36) [not null]
+  kind varchar(12) [not null]
+  source varchar(12) [not null]
+  image_url varchar(160) [not null]
+  promoter_name varchar(160) [not null]
+  employee_code varchar(80) [not null]
+  location_id varchar(80)
+  location_name varchar(160)
+  timezone varchar(80) [not null]
+  captured_at timestamptz
+  uploaded_at timestamptz [not null]
+  latitude "double precision"
+  longitude "double precision"
+  accuracy_meters "double precision"
+  location_at timestamptz
+  note varchar(300)
+
+  indexes {
+    image_url [unique, name: 'promoter_photos_image_url_key']
+    (promoter_id, upload_id) [unique, name: 'promoter_photos_promoter_id_upload_id_key']
+    (uploaded_at [desc], id [desc]) [name: 'promoter_photos_gallery_idx']
+    (promoter_id, kind, uploaded_at [desc], id [desc]) [name: 'promoter_photos_profile_idx']
+  }
+
+  checks {
+    `(accuracy_meters > (0)::double precision)` [name: 'promoter_photos_accuracy_meters_check']
+    `(((kind)::text <> 'WORK'::text) OR ((location_id IS NOT NULL) AND (latitude IS NOT NULL) AND (longitude IS NOT NULL) AND (accuracy_meters IS NOT NULL) AND (location_at IS NOT NULL)))` [name: 'promoter_photos_check']
+    `((((source)::text = 'CAMERA'::text) AND (captured_at IS NOT NULL)) OR (((source)::text = 'GALLERY'::text) AND (captured_at IS NULL)))` [name: 'promoter_photos_check1']
+    `((kind)::text = ANY ((ARRAY['PROFILE'::character varying, 'WORK'::character varying, 'PUNCH_IN'::character varying])::text[]))` [name: 'promoter_photos_kind_check']
+    `((latitude >= ('-90'::integer)::double precision) AND (latitude <= (90)::double precision))` [name: 'promoter_photos_latitude_check']
+    `((longitude >= ('-180'::integer)::double precision) AND (longitude <= (180)::double precision))` [name: 'promoter_photos_longitude_check']
+    `((source)::text = ANY ((ARRAY['CAMERA'::character varying, 'GALLERY'::character varying])::text[]))` [name: 'promoter_photos_source_check']
+  }
+}
+
+Table attendance_days {
+  id varchar(64) [pk]
+  promoter_id varchar(36) [not null]
+  work_date date [not null]
+  location_id varchar(80)
+  location_name varchar(160)
+  timezone varchar(80) [not null]
+  shift_start timestamp(3) [not null]
+  shift_end timestamp(3) [not null]
+  target_minutes integer [not null]
+  created_at timestamp(3) [not null, default: `CURRENT_TIMESTAMP`]
+  presence_interval_minutes integer [not null, default: 15]
+
+  indexes {
+    (id, promoter_id) [unique, name: 'attendance_days_id_promoter_id_key']
+    (promoter_id, work_date) [unique, name: 'attendance_days_promoter_id_work_date_key']
+    (work_date, promoter_id) [name: 'attendance_days_date_idx']
+  }
+
+  checks {
+    `(shift_end > shift_start)` [name: 'attendance_days_check']
+    `(presence_interval_minutes = ANY (ARRAY[1, 5, 10, 15, 30]))` [name: 'attendance_days_presence_interval_minutes_check']
+    `((target_minutes >= 1) AND (target_minutes <= 1440))` [name: 'attendance_days_target_minutes_check']
+  }
+}
+
+Table attendance_interval_changes {
+  id bigint [pk, increment]
+  promoter_id varchar(36) [not null]
+  work_date date [not null]
+  effective_at timestamptz [not null]
+  previous_minutes integer [not null]
+  interval_minutes integer [not null]
+
+  indexes {
+    (work_date, promoter_id, effective_at, id) [name: 'attendance_interval_changes_day_idx']
+  }
+
+  checks {
+    `(previous_minutes <> interval_minutes)` [name: 'attendance_interval_changes_check']
+    `(interval_minutes = ANY (ARRAY[1, 5, 10, 15, 30]))` [name: 'attendance_interval_changes_interval_minutes_check']
+    `(previous_minutes = ANY (ARRAY[1, 5, 10, 15, 30]))` [name: 'attendance_interval_changes_previous_minutes_check']
+  }
+}
+
+Table location_events {
+  event_id varchar(36) [pk]
+  promoter_id varchar(36) [not null]
+  captured_at timestamp(3) [not null]
+  status varchar(40) [not null]
+  latitude "double precision" [not null]
+  longitude "double precision" [not null]
+  accuracy_meters "double precision" [not null]
+  source varchar(30) [not null]
+  mock_location boolean [not null]
+  device_id varchar(120) [not null]
+  sequence_number bigint [not null]
+  distance_meters "double precision"
+  location_id varchar(80)
+  location_name varchar(160)
+  shift_starts_at time
+  shift_ends_at time
+  shift_timezone varchar(80)
+  target_minutes integer
+  received_at timestamp(3) [default: `CURRENT_TIMESTAMP`]
+  attendance_day_id varchar(64) [not null]
+  deleted_at timestamp(3)
+  punched_at timestamp(3)
+
+  indexes {
+    (promoter_id, device_id, sequence_number) [unique, name: 'location_events_promoter_id_device_id_sequence_number_key']
+    (attendance_day_id, captured_at) [name: 'location_events_day_idx']
+    (promoter_id, captured_at) [name: 'location_events_time_idx']
+  }
+
+  checks {
+    `(accuracy_meters >= (0)::double precision)` [name: 'location_events_accuracy_meters_check']
+    `(distance_meters >= (0)::double precision)` [name: 'location_events_distance_meters_check']
+    `((latitude >= ('-90'::integer)::double precision) AND (latitude <= (90)::double precision))` [name: 'location_events_latitude_check']
+    `((longitude >= ('-180'::integer)::double precision) AND (longitude <= (180)::double precision))` [name: 'location_events_longitude_check']
+    `((target_minutes >= 1) AND (target_minutes <= 1440))` [name: 'location_events_target_minutes_check']
+  }
+}
+
+Table issued_access {
+  id varchar(36) [pk]
+  promoter_id varchar(36) [not null]
+  issued_at timestamp(3) [not null]
+  profile_json text [not null]
+  products_json text [not null]
+
+  indexes {
+    (promoter_id, id) [unique, name: 'issued_access_promoter_id_id_key']
+  }
+}
+
+Table presence_reports {
+  id varchar(36) [pk]
+  source_presence_id varchar(120) [not null]
+  access_id varchar(36)
+  promoter_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+  location_name varchar(160) [not null]
+  checked_in_at timestamp(3) [not null]
+  checked_out_at timestamp(3)
+  attendance_day_id varchar(64) [not null]
+  deleted_at timestamp(3)
+
+  indexes {
+    (promoter_id, source_presence_id) [unique, name: 'presence_reports_promoter_id_source_presence_id_key']
+    (promoter_id, access_id) [name: 'presence_access_idx']
+    attendance_day_id [name: 'presence_reports_day_idx']
+  }
+
+  checks {
+    `(checked_out_at >= checked_in_at)` [name: 'presence_reports_check']
+  }
+}
+
+
+// Product catalog and inventory
+
+Table product_categories {
+  id varchar(36) [pk]
+  name varchar(120) [not null]
+
+  indexes {
+    (`lower(name::text)`) [unique, name: 'product_categories_name_idx']
+  }
+
+  checks {
+    `(TRIM(BOTH FROM name) <> ''::text)` [name: 'product_categories_name_check']
+  }
+}
+
+Table products {
+  id varchar(36) [pk]
+  sku varchar(80) [not null]
+  name varchar(160) [not null]
+  category_id varchar(36)
+  image_url text
+  status varchar(30) [not null, default: `'Active'::character varying`]
+  product_type varchar(20) [not null, default: `'SALE'::character varying`]
+  product_role varchar(20) [not null, default: `'PARENT'::character varying`]
+  price numeric(12,2) [not null]
+  total_quantity integer [not null, default: 1]
+  minimum_stock integer [not null, default: 0]
+  units_per_box integer
+  available_at_all_locations boolean [not null, default: true]
+  back_office_minimum_stock integer [not null, default: 0]
+  total_minimum_stock integer [not null, default: 0]
+
+  indexes {
+    sku [unique, name: 'products_sku_key']
+    category_id [name: 'products_category_idx']
+  }
+
+  checks {
+    `(back_office_minimum_stock >= 0)` [name: 'products_back_office_minimum_stock_check']
+    `((((product_role)::text = 'PARENT'::text) AND (price > (0)::numeric)) OR (((product_role)::text = 'CHILD'::text) AND (price = (0)::numeric) AND (total_quantity = 1)))` [name: 'products_check']
+    `(minimum_stock >= 0)` [name: 'products_minimum_stock_check']
+    `(TRIM(BOTH FROM name) <> ''::text)` [name: 'products_name_check']
+    `((product_role)::text = ANY ((ARRAY['PARENT'::character varying, 'CHILD'::character varying])::text[]))` [name: 'products_product_role_check']
+    `((product_type)::text = ANY ((ARRAY['SALE'::character varying, 'PACKAGING'::character varying])::text[]))` [name: 'products_product_type_check']
+    `(TRIM(BOTH FROM sku) <> ''::text)` [name: 'products_sku_check']
+    `((status)::text = ANY ((ARRAY['Active'::character varying, 'Inactive'::character varying])::text[]))` [name: 'products_status_check']
+    `(total_minimum_stock >= 0)` [name: 'products_total_minimum_stock_check']
+    `((total_quantity >= 1) AND (total_quantity <= 1000000))` [name: 'products_total_quantity_check']
+    `(units_per_box > 0)` [name: 'products_units_per_box_check']
+  }
+}
+
+Table product_parents {
+  child_id varchar(36) [not null]
+  parent_id varchar(36) [not null]
+
+  indexes {
+    (child_id, parent_id) [pk, name: 'product_parents_pkey']
+    parent_id [name: 'product_parents_parent_idx']
+  }
+
+  checks {
+    `((child_id)::text <> (parent_id)::text)` [name: 'product_parents_check']
+  }
+}
+
+Table product_available_locations {
+  product_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+
+  indexes {
+    (product_id, location_id) [pk, name: 'product_available_locations_pkey']
+    (location_id, product_id) [name: 'product_available_locations_location_idx']
+  }
+}
+
+Table product_location_stock {
+  product_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+  stock integer [not null]
+
+  indexes {
+    (product_id, location_id) [pk, name: 'product_location_stock_pkey']
+    (location_id, product_id) [name: 'stock_location_idx']
+  }
+
+  checks {
+    `(stock >= 0)` [name: 'product_location_stock_stock_check']
+  }
+
+  Note: 'Current balance per kiosk and product. A stock change writes a balance snapshot to kiosk_stock_history through a PostgreSQL trigger.'
+}
+
+Table back_office_stock {
+  back_office_id varchar(36) [not null]
+  product_id varchar(36) [not null]
+  boxes integer [not null]
+
+  indexes {
+    (back_office_id, product_id) [pk, name: 'back_office_stock_pkey']
+  }
+
+  checks {
+    `(boxes >= 0)` [name: 'back_office_stock_boxes_check']
+  }
+}
+
+Table back_office_location_stock {
+  location_id varchar(80) [not null]
+  product_id varchar(36) [not null]
+  boxes integer [not null]
+  loose_minis integer [not null, default: 0]
+
+  indexes {
+    (location_id, product_id) [pk, name: 'back_office_location_stock_pkey']
+  }
+
+  checks {
+    `((boxes >= 0) AND (loose_minis >= 0) AND ((boxes > 0) OR (loose_minis > 0)))` [name: 'back_office_location_stock_counts_check']
+  }
+}
+
+Table back_office_transfers {
+  request_id varchar(32) [pk]
+  back_office_id varchar(36)
+  location_id varchar(80) [not null]
+  product_id varchar(36) [not null]
+  boxes integer [not null]
+  units integer [not null]
+  loose_units integer [not null, default: 0]
+
+  checks {
+    `(boxes >= 0)` [name: 'back_office_transfers_boxes_check']
+    `(units > 0)` [name: 'back_office_transfers_units_check']
+  }
+}
+
+Table kiosk_stock_history {
+  id bigint [pk, increment]
+  product_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+  observed_at timestamptz [not null, default: `clock_timestamp()`]
+  change_batch uuid [not null, default: `gen_random_uuid()`]
+  balance integer [not null]
+
+  indexes {
+    (product_id, location_id, change_batch) [unique, name: 'kiosk_stock_history_product_id_location_id_change_batch_key']
+    (product_id, location_id, observed_at, id) [name: 'kiosk_stock_history_period_idx']
+  }
+
+  checks {
+    `(balance >= 0)` [name: 'kiosk_stock_history_balance_check']
+  }
+
+  Note: 'One balance snapshot per stock change batch, kiosk and product. Opening stock is the latest balance before the selected day begins in Asia/Kolkata.'
+}
+
+Table kiosk_inventory_tracking {
+  id integer [pk]
+  started_at timestamptz [not null]
+
+  checks {
+    `(id = 1)` [name: 'kiosk_inventory_tracking_id_check']
+  }
+
+  Note: 'Singleton tracking start. The report uses the OPENING movement as the baseline when the report starts before tracking began.'
+}
+
+Table kiosk_inventory_movements {
+  id bigint [pk, increment]
+  product_id varchar(36) [not null]
+  location_id varchar(80) [not null]
+  occurred_at timestamptz [not null, default: `clock_timestamp()`]
+  kind varchar(20) [not null]
+  delta bigint [not null]
+  expected_count integer
+  physical_count integer
+  actor_login varchar(120)
+  submission_id varchar(36)
+
+  indexes {
+    submission_id [unique, name: 'kiosk_inventory_movements_submission_id_key']
+    (location_id, occurred_at, product_id, id) [name: 'kiosk_inventory_movements_location_time_idx']
+  }
+
+  checks {
+    `((((kind)::text = 'COUNT'::text) AND (expected_count IS NOT NULL) AND (physical_count IS NOT NULL) AND (expected_count >= 0) AND (physical_count >= 0) AND (delta = ((physical_count)::bigint - expected_count)) AND (actor_login IS NOT NULL)) OR (((kind)::text <> 'COUNT'::text) AND (expected_count IS NULL) AND (physical_count IS NULL) AND (submission_id IS NULL)))` [name: 'kiosk_inventory_movements_check']
+    `((kind)::text = ANY ((ARRAY['OPENING'::character varying, 'INWARD'::character varying, 'SALE'::character varying, 'SALE_REVERSAL'::character varying, 'ADJUSTMENT'::character varying, 'COUNT'::character varying])::text[]))` [name: 'kiosk_inventory_movements_kind_check']
+  }
+
+  Note: 'OPENING stores the starting baseline. COUNT stores physical_count minus expected_count as delta. Sales, reversals, inward stock and other adjustments are also recorded here.'
+}
+
+Table inventory_update_policy {
+  id integer [pk]
+  monday_only boolean [not null]
+
+  checks {
+    `(id = 1)` [name: 'inventory_update_policy_id_check']
+  }
+}
+
+
+// Sales
+
+Table sales {
+  id varchar(36) [pk]
+  transaction_id varchar(80) [not null]
+  promoter_id varchar(36) [not null]
+  created_at timestamp(3) [not null]
+  total_amount numeric(12,2) [not null]
+  status varchar(30) [not null]
+  idempotency_key varchar(120)
+  location_id varchar(80)
+  deleted_at timestamp(3)
+  deleted_by varchar(120)
+
+  indexes {
+    idempotency_key [unique, name: 'sales_idempotency_key_key']
+    transaction_id [unique, name: 'sales_transaction_id_key']
+    location_id [name: 'sales_location_idx']
+    (promoter_id, created_at [desc]) [name: 'sales_promoter_time_idx']
+    (created_at [desc]) [name: 'sales_time_idx']
+  }
+
+  checks {
+    `((deleted_at IS NULL) = (deleted_by IS NULL))` [name: 'sales_check']
+    `((status)::text = ANY ((ARRAY['CONFIRMED'::character varying, 'REJECTED'::character varying, 'REQUIRES_REVIEW'::character varying])::text[]))` [name: 'sales_status_check']
+    `(total_amount >= (0)::numeric)` [name: 'sales_total_amount_check']
+  }
+}
+
+Table sale_items {
+  id varchar(36) [pk]
+  sale_id varchar(36) [not null]
+  product_id varchar(36) [not null]
+  product_name varchar(160) [not null]
+  sku varchar(80)
+  quantity integer [not null]
+  unit_price numeric(12,2) [not null]
+  children_json text [not null, default: `'[]'::text`]
+
+  indexes {
+    product_id [name: 'sale_items_product_idx']
+    sale_id [name: 'sale_items_sale_idx']
+  }
+
+  checks {
+    `((quantity >= 1) AND (quantity <= 1000000))` [name: 'sale_items_quantity_check']
+    `(unit_price >= (0)::numeric)` [name: 'sale_items_unit_price_check']
+  }
+}
+
+Table imported_sales {
+  owner_id varchar(36) [not null]
+  source_sale_id varchar(120) [not null]
+  sale_id varchar(36) [not null]
+
+  indexes {
+    (owner_id, source_sale_id) [pk, name: 'imported_sales_pkey']
+    sale_id [name: 'imported_sales_sale_idx']
+  }
+}
+
+
+// Notifications
+
+Table notification_settings {
+  id integer [pk]
+  sales_email text [not null, default: `''::character varying`]
+  daily_sales boolean [not null, default: false]
+  weekly_sales boolean [not null, default: false]
+  monthly_sales boolean [not null, default: false]
+  stock_email text [not null, default: `''::character varying`]
+  stock_alerts boolean [not null, default: false]
+  revision integer [not null, default: 0]
+
+  checks {
+    `(id = 1)` [name: 'notification_settings_id_check']
+  }
+}
+
+Table notification_sender {
+  id integer [pk]
+  provider varchar(20) [not null, default: `'SERVER_SMTP'::character varying`]
+  email varchar(254) [not null, default: `''::character varying`]
+  encrypted_password varchar(128) [not null, default: `''::character varying`]
+  revision integer [not null, default: 0]
+
+  checks {
+    `(id = 1)` [name: 'notification_sender_id_check']
+    `((provider)::text = ANY ((ARRAY['SERVER_SMTP'::character varying, 'GMAIL'::character varying, 'GOOGLE_WORKSPACE'::character varying])::text[]))` [name: 'notification_sender_provider_check']
+  }
+}
+
+Table notification_sales_periods {
+  frequency varchar(10) [pk]
+  period_end date [not null]
+}
+
+Table notification_low_stock {
+  location_id varchar(80) [not null]
+  product_id varchar(36) [not null]
+  area varchar(12) [not null]
+
+  indexes {
+    (location_id, product_id, area) [pk, name: 'notification_low_stock_pkey']
+  }
+
+  checks {
+    `((area)::text = ANY ((ARRAY['KIOSK'::character varying, 'BACK_OFFICE'::character varying, 'TOTAL'::character varying])::text[]))` [name: 'notification_low_stock_area_check']
+  }
+}
+
+
+// Finance department
+// A Super Admin creates Finance accounts in Admins. Finance, Admin and Super Admin can access the Finance dashboard and export finance entries.
+// Dashboard data flow: finance_entries -> finance_daily -> Finance dashboard.
+
+Table finance_imports {
+  id uuid [pk]
+  filename varchar(255) [not null]
+  file_sha256 char(64) [not null]
+  uploaded_by varchar(36) [not null]
+  created_at timestamptz [not null, default: `now()`]
+  status text [not null, default: `'QUEUED'::text`]
+  row_count bigint
+  error text
+
+  indexes {
+    // CREATE UNIQUE INDEX finance_import_digest_idx ON public.finance_imports USING btree (file_sha256) WHERE (status <> 'FAILED'::text)
+    (created_at [desc], id [desc]) [name: 'finance_import_history_idx']
+    // CREATE INDEX finance_import_queue_idx ON public.finance_imports USING btree (created_at, id) WHERE (status = 'QUEUED'::text)
+  }
+
+  checks {
+    `(status = ANY (ARRAY['QUEUED'::text, 'COMPLETED'::text, 'FAILED'::text]))` [name: 'finance_imports_status_check']
+  }
+
+  Note: 'Finance import history. uploaded_by records the uploader ID for audit purposes.'
+}
+
+Table finance_entries {
+  source_name text
+  transaction_date date [not null]
+  party_name text
+  party_code text
+  item_name text
+  item_code text
+  quantity numeric
+  alt_quantity numeric
+  rate numeric
+  value numeric
+  voucher_type text
+  voucher_no text
+  ledger text
+  sku text
+  brand text [not null]
+  city text [not null]
+  region text [not null]
+  state text [not null]
+
+  // CREATE INDEX finance_entries_date_idx ON public.finance_entries USING brin (transaction_date) WITH (pages_per_range='32', autosummarize='on')
+
+  Note: 'Standalone Finance department transactions. City, region and state are fields from the finance import.'
+}
+
+Table finance_daily {
+  transaction_date date [not null]
+  brand text [not null]
+  city text [not null]
+  region text [not null]
+  state text [not null]
+  row_count bigint [not null]
+  quantity numeric [not null]
+  alt_quantity numeric [not null]
+  value numeric [not null]
+
+  indexes {
+    (transaction_date, brand, city, region, state) [pk, name: 'finance_daily_pkey']
+  }
+
+  Note: 'The Finance dashboard reads this daily summary of finance_entries, grouped by transaction_date, brand, city, region and state.'
+}
+
+
+// Database administration
+
+Table uploaded_backup {
+  singleton boolean [pk, default: true]
+  filename varchar(190) [not null]
+  uploaded_at timestamptz [not null, default: `CURRENT_TIMESTAMP`]
+  uploaded_by text [not null]
+  archive bytea [not null]
+
+  checks {
+    `((octet_length(archive) >= 1) AND (octet_length(archive) <= 20971520))` [name: 'uploaded_backup_archive_check']
+    `singleton` [name: 'uploaded_backup_singleton_check']
+  }
+}
+
+Table flyway_schema_history {
+  installed_rank integer [pk]
+  version varchar(50)
+  description varchar(200) [not null]
+  type varchar(20) [not null]
+  script varchar(1000) [not null]
+  checksum integer
+  installed_by varchar(100) [not null]
+  installed_on timestamp [not null, default: `now()`]
+  execution_time integer [not null]
+  success boolean [not null]
+
+  indexes {
+    success [name: 'flyway_schema_history_s_idx']
+  }
+
+  Note: 'Migration history maintained by Flyway.'
+}
+
+// Foreign keys enforced by PostgreSQL
+
+Ref app_users_promoter_id_fkey: promoters.id - app_users.promoter_id [delete: cascade]
+Ref attendance_days_promoter_id_fkey: attendance_days.promoter_id > promoters.id
+Ref attendance_interval_changes_promoter_id_fkey: attendance_interval_changes.promoter_id > promoters.id [delete: cascade]
+Ref auth_sessions_user_id_fkey: auth_sessions.user_id > app_users.id [delete: cascade]
+Ref back_office_location_stock_location_id_fkey: back_office_location_stock.location_id > locations.id
+Ref back_office_location_stock_product_id_fkey: back_office_location_stock.product_id > products.id [delete: cascade]
+Ref back_office_stock_back_office_id_fkey: back_office_stock.back_office_id > back_offices.id
+Ref back_office_stock_product_id_fkey: back_office_stock.product_id > products.id [delete: cascade]
+Ref imported_sales_owner_id_fkey: imported_sales.owner_id > promoters.id
+Ref imported_sales_sale_id_fkey: imported_sales.sale_id > sales.id
+Ref issued_access_promoter_id_fkey: issued_access.promoter_id > promoters.id
+Ref location_events_day_fk: location_events.(attendance_day_id, promoter_id) > attendance_days.(id, promoter_id)
+Ref location_events_promoter_id_fkey: location_events.promoter_id > promoters.id
+Ref locations_back_office_id_fkey: locations.back_office_id > back_offices.id
+Ref notification_low_stock_location_id_fkey: notification_low_stock.location_id > locations.id [delete: cascade]
+Ref notification_low_stock_product_id_fkey: notification_low_stock.product_id > products.id [delete: cascade]
+Ref presence_reports_day_fk: presence_reports.(attendance_day_id, promoter_id) > attendance_days.(id, promoter_id)
+Ref presence_reports_promoter_id_access_id_fkey: presence_reports.(promoter_id, access_id) > issued_access.(promoter_id, id)
+Ref product_available_locations_location_id_fkey: product_available_locations.location_id > locations.id [delete: cascade]
+Ref product_available_locations_product_id_fkey: product_available_locations.product_id > products.id [delete: cascade]
+Ref product_location_stock_location_id_fkey: product_location_stock.location_id > locations.id
+Ref product_location_stock_product_id_fkey: product_location_stock.product_id > products.id [delete: cascade]
+Ref product_parents_child_id_fkey: product_parents.child_id > products.id [delete: cascade]
+Ref product_parents_parent_id_fkey: product_parents.parent_id > products.id
+Ref products_category_id_fkey: products.category_id > product_categories.id
+Ref promoter_coordinate_requests_promoter_id_fkey: promoter_coordinate_requests.promoter_id > promoters.id [delete: cascade]
+Ref promoter_photos_promoter_id_fkey: promoter_photos.promoter_id > promoters.id
+Ref promoters_location_id_fkey: promoters.location_id > locations.id [delete: set null]
+Ref sale_items_product_id_fkey: sale_items.product_id > products.id
+Ref sale_items_sale_id_fkey: sale_items.sale_id > sales.id
+Ref sales_location_id_fkey: sales.location_id > locations.id
+Ref sales_promoter_id_fkey: sales.promoter_id > promoters.id
+Ref super_admins_user_id_account_role_fkey: app_users.(id, role) - super_admins.(user_id, account_role) [delete: cascade]
+
+// Logical links shown for diagram navigation
+
+Ref: kiosk_stock_history.(product_id, location_id) > product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Balance snapshots share the kiosk and product key.']
+Ref: kiosk_inventory_movements.(product_id, location_id) > product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Movements are reconciled against the same kiosk and product balance.']
+Ref: kiosk_stock_history.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: kiosk_stock_history.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: kiosk_inventory_movements.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: kiosk_inventory_movements.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: kiosk_inventory_movements.actor_login > app_users.login [color: #D97706, note: 'Logical link. Physical count actor login as recorded at submission.']
+Ref: audit_events.actor_id > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: back_office_transfers.back_office_id > back_offices.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: back_office_transfers.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: back_office_transfers.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: attendance_days.location_id > locations.id [color: #D97706, note: 'Logical link. Location at the time the attendance day was created.']
+Ref: location_events.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: presence_reports.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: promoter_coordinate_requests.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: promoter_coordinate_requests.reviewed_by > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: promoter_photos.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: sales.deleted_by > app_users.login [color: #D97706, note: 'Logical link. Login of the person who deleted the sale.']
+Ref: uploaded_backup.uploaded_by > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: authenticated_users.id > app_users.id [color: #D97706, note: 'Logical link. View source.']
+Ref: authenticated_users.id > super_admins.user_id [color: #D97706, note: 'Logical link. Optional elevated role in the view.']
+Ref: promoter_details.id > promoters.id [color: #D97706, note: 'Logical link. View source.']
+Ref: promoter_details.location_id > locations.id [color: #D97706, note: 'Logical link. Location name displayed by the view.']

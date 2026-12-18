@@ -48,14 +48,18 @@ class PromoterPhotosController {
     if (!"PROMOTER".equals(actor.role()) || actor.promoterId() == null) throw forbidden();
     String promoterId = actor.promoterId();
     String uploadId = uuid(submission.uploadId()).toString();
-    // Serialize retries for the same promoter and snapshot the assignment at upload time.
+    String kind = kind(submission.kind());
+    // For a punch-in photo, the upload ID is the device's punch ID. Punches
+    // and photos can sync independently, and retries only save one photo.
     var locks = db.queryForList("SELECT id FROM promoters WHERE id=? FOR UPDATE", String.class, promoterId);
     if (locks.isEmpty()) throw missing();
     var existing = db.query("SELECT * FROM promoter_photos WHERE promoter_id=? AND upload_id=?",
         PromoterPhotosController::photo, promoterId, uploadId);
-    if (!existing.isEmpty()) return existing.get(0);
+    if (!existing.isEmpty()) {
+      if (!kind.equals(existing.get(0).kind())) throw invalid("Photo upload ID already used.");
+      return existing.get(0);
+    }
 
-    String kind = kind(submission.kind());
     boolean work = "WORK".equals(kind);
     String source = submission.source();
     if (!"CAMERA".equals(source) && !"GALLERY".equals(source)) throw invalid("Choose the camera or gallery.");
@@ -163,8 +167,8 @@ class PromoterPhotosController {
   }
 
   private static String kind(String value) {
-    if ("PROFILE".equals(value) || "WORK".equals(value)) return value;
-    throw invalid("Choose a profile or work photo.");
+    if ("PROFILE".equals(value) || "WORK".equals(value) || "PUNCH_IN".equals(value)) return value;
+    throw invalid("Choose a profile, work, or punch-in photo.");
   }
 
   private static boolean inRange(Double value, double minimum, double maximum) {
