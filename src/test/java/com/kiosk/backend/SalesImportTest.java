@@ -121,6 +121,8 @@ class SalesImportTest {
     assertEquals(8, stock());
     assertEquals(1, service.importBackup(backup).get("salesSkipped"));
     assertEquals(8, stock());
+    assertEquals(-2L, database.queryForObject("SELECT SUM(delta) FROM kiosk_inventory_movements WHERE kind='SALE'", Long.class));
+    assertEquals(1, database.queryForObject("SELECT COUNT(*) FROM kiosk_inventory_movements WHERE kind='SALE'", Integer.class));
     assertEquals(1, count("products"));
     assertEquals(1, count("promoters"));
     assertEquals("product", database.queryForObject("SELECT product_id FROM sale_items", String.class));

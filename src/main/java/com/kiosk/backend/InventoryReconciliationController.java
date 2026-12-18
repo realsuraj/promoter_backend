@@ -1,0 +1,111 @@
+package com.kiosk.backend;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.*;
+import java.util.*;
+
+@RestController
+@RequestMapping("/api/v1/admin/inventory-management/reconciliation")
+class InventoryReconciliationController {
+  private final JdbcTemplate db;
+  private static final ZoneId ZONE = ZoneId.of("Asia/Kolkata");
+
+  InventoryReconciliationController(JdbcTemplate db) { this.db = db; }
+
+  record Tally(int expected, int physical, int variance, String actor, OffsetDateTime at) {}
+  record Row(String productId, String name, String sku, long opening, long inward, long salesOutward,
+      long reversals, long adjustments, long expectedClosing, long tallyAdjustment, long systemClosing,
+      long unexplainedDifference, Tally latestTally) {}
+  record Report(LocalDate date, OffsetDateTime trackingStartedAt, boolean available, boolean partial, List<Row> rows) {}
+
+  @GetMapping
+  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  Report report(HttpServletRequest request, @RequestParam LocalDate date, @RequestParam String locationId) {
+    if (!(request.getAttribute("principal") instanceof Principal actor) || !"SUPER_ADMIN".equals(actor.role()))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Only the super admin can view inventory reconciliation.");
+    var now = OffsetDateTime.now(ZONE);
+    if (date.isAfter(now.toLocalDate())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select today or a past date.");
+    if (db.queryForObject("SELECT COUNT(*) FROM locations WHERE id=?", Integer.class, locationId) == 0)
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Location not found.");
+    var started = db.queryForObject("SELECT started_at FROM kiosk_inventory_tracking WHERE id=1", OffsetDateTime.class);
+    var start = date.atStartOfDay(ZONE).toOffsetDateTime();
+    var end = date.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
+    if (!end.isAfter(started)) return new Report(date, started, false, false, List.of());
+    boolean partial = start.isBefore(started);
+    var opening = partial ? baseline(locationId) : historyBalances(locationId, start);
+    var closing = date.equals(now.toLocalDate()) ? currentBalances(locationId) : historyBalances(locationId,end);
+
+    var movements = new HashMap<String, Map<String,Long>>();
+    db.query("""
+        SELECT product_id,kind,SUM(delta) AS delta FROM kiosk_inventory_movements
+        WHERE location_id=? AND kind <> 'OPENING' AND occurred_at >= ? AND occurred_at < ?
+        GROUP BY product_id,kind
+        """, rs -> { movements.computeIfAbsent(rs.getString("product_id"), ignored -> new HashMap<>())
+            .put(rs.getString("kind"),rs.getLong("delta")); }, locationId, partial ? started : start,end);
+    var tallies = new HashMap<String,Tally>();
+    db.query("""
+        SELECT product_id,expected_count,physical_count,actor_login,occurred_at FROM (
+          SELECT product_id,expected_count,physical_count,actor_login,occurred_at,
+                 ROW_NUMBER() OVER(PARTITION BY product_id ORDER BY occurred_at DESC,id DESC) AS rn
+          FROM kiosk_inventory_movements WHERE location_id=? AND kind='COUNT' AND occurred_at >= ? AND occurred_at < ?
+        ) AS counts WHERE rn=1
+        """, rs -> {
+      int expected = rs.getInt("expected_count"), physical = rs.getInt("physical_count");
+      tallies.put(rs.getString("product_id"),new Tally(expected,physical,physical-expected,rs.getString("actor_login"),rs.getObject("occurred_at",OffsetDateTime.class)));
+    }, locationId,partial ? started : start,end);
+    var catalog = new LinkedHashMap<String,Map<String,Object>>();
+    db.queryForList("""
+        SELECT id,name,sku FROM products p WHERE p.available_at_all_locations OR EXISTS (
+          SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=?)
+        ORDER BY name,id
+        """,locationId).forEach(product -> catalog.put(product.get("id").toString(),product));
+    var ids = new LinkedHashSet<>(catalog.keySet());
+    ids.addAll(opening.keySet()); ids.addAll(closing.keySet()); ids.addAll(movements.keySet());
+    // Include historical products that are no longer available at the selected kiosk.
+    for (var product : db.queryForList("SELECT id,name,sku FROM products")) {
+      String id = product.get("id").toString();
+      if (ids.contains(id)) catalog.putIfAbsent(id, product);
+    }
+    var rows = new ArrayList<Row>();
+    for (var id : ids) {
+      var product = catalog.getOrDefault(id,Map.of("name",id,"sku",""));
+      var changes = movements.getOrDefault(id,Map.of());
+      long initial = opening.getOrDefault(id,0L), inward = changes.getOrDefault("INWARD",0L),
+          sales = -changes.getOrDefault("SALE",0L), reversals = changes.getOrDefault("SALE_REVERSAL",0L),
+          adjustments = changes.getOrDefault("ADJUSTMENT",0L), count = changes.getOrDefault("COUNT",0L);
+      long expected = initial + inward - sales + reversals + adjustments;
+      long actual = closing.getOrDefault(id,0L);
+      rows.add(new Row(id,product.get("name").toString(),product.get("sku").toString(),initial,inward,sales,reversals,
+          adjustments,expected,count,actual,actual-expected-count,tallies.get(id)));
+    }
+    rows.sort(Comparator.comparing(Row::name).thenComparing(Row::productId));
+    return new Report(date,started,true,partial,rows);
+  }
+
+  private Map<String,Long> baseline(String location) {
+    return balances("SELECT product_id,delta AS balance FROM kiosk_inventory_movements WHERE location_id=? AND kind='OPENING'", location);
+  }
+  private Map<String,Long> historyBalances(String location, OffsetDateTime cutoff) {
+    return balances("""
+        SELECT product_id,balance FROM (
+          SELECT product_id,balance,ROW_NUMBER() OVER(PARTITION BY product_id ORDER BY observed_at DESC,id DESC) AS rn
+          FROM kiosk_stock_history WHERE location_id=? AND observed_at < ?
+        ) AS balances WHERE rn=1
+        """, location,cutoff);
+  }
+  private Map<String,Long> currentBalances(String location) {
+    return balances("SELECT product_id,stock AS balance FROM product_location_stock WHERE location_id=?",location);
+  }
+  private Map<String,Long> balances(String sql, Object... args) {
+    var result = new HashMap<String,Long>();
+    db.query(sql, rs -> { result.put(rs.getString("product_id"),rs.getLong("balance")); }, args);
+    return result;
+  }
+}

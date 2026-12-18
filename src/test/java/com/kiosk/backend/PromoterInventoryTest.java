@@ -66,6 +66,8 @@ class PromoterInventoryTest {
     assertEquals(new BackOfficeBalance(3, 50), BackOfficeBalance.read(db, "other", "mini"));
     assertEquals(12, db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='mini' AND location_id='assigned'", Integer.class));
     assertEquals(4, db.queryForObject("SELECT count(*) FROM audit_events WHERE actor_role='PROMOTER'", Integer.class));
+    assertEquals(12, db.queryForObject("SELECT physical_count FROM kiosk_inventory_movements WHERE kind='COUNT' AND actor_login='EMP1'", Integer.class));
+    assertEquals(0, db.queryForObject("SELECT expected_count FROM kiosk_inventory_movements WHERE kind='COUNT' AND actor_login='EMP1'", Integer.class));
     long id = db.queryForObject("SELECT id FROM audit_events WHERE inventory_submission_id=?", Long.class, submission.get("submissionId").toString());
     api.perform(get("/api/v1/admin/audit-events/" + id).requestAttr("principal", OWNER))
         .andExpect(status().isOk())

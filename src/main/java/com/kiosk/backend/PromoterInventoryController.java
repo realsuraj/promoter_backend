@@ -125,6 +125,7 @@ class PromoterInventoryController {
     String location = locationName(locationId);
     if (body.balance() == Balance.KIOSK) {
       updateKiosk(productId, locationId, count, expected);
+      InventoryMovements.count(db, productId, locationId, expected, count, actor, null);
     } else {
       updateBackOffice(productId, locationId, product, body, count, expected);
     }
