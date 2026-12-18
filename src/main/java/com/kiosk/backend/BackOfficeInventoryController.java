@@ -35,6 +35,10 @@ class BackOfficeInventoryController {
   @Transactional(readOnly = true)
   Map<String, Object> inventory(HttpServletRequest request) {
     requireAdmin(request);
+    return readInventory(db);
+  }
+
+  static Map<String, Object> readInventory(JdbcTemplate db) {
     return Map.of(
         "stocks", db.queryForList("""
             SELECT location_id AS "locationId",product_id AS "productId",boxes,loose_minis AS "looseMinis"
@@ -177,7 +181,7 @@ class BackOfficeInventoryController {
   }
 
   private static Principal requireAdmin(HttpServletRequest request) {
-    if (request.getAttribute("principal") instanceof Principal user && AccessRoles.isAdmin(user.role())) return user;
+    if (request.getAttribute("principal") instanceof Principal user && AccessRoles.isInventoryManager(user.role())) return user;
     throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
   }
 

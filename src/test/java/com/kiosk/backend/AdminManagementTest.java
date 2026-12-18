@@ -39,15 +39,17 @@ class AdminManagementTest {
     db.update("INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id) VALUES('promoter-user','EMP',?,'PROMOTER','Promoter','promoter')",encoder.encode(PASSWORD));
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql"),new ClassPathResource("db/migration/V4__attendance_assignment_snapshots.sql")).execute(source);
     TestDatabaseSchema.populateAttendanceDays(source);
+    TestDatabaseSchema.populateInventoryAudit(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__manager_roles.sql")).execute(source);
     tokens=new TokenService("super-admin-tests-stable-signing-key-32-characters",db,encoder);
-    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class)),new AdminSessionController(tokens,mock(AuditEvents.class)),
+    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class)),new AdminSessionController(tokens,new AuditEvents(db,mapper)),
         new ApiController(db,tokens,encoder,new LocationEvidenceService(db),mock(AuditEvents.class)),
         new CategoryMasterController(new CategoryMasterService(db),mock(AuditEvents.class))).addFilters(new AuthFilter(tokens)).build();
   }
 
   private String bearer(String login) { return "Bearer "+tokens.login(login,PASSWORD).get("accessToken"); }
   private String body(String login,String password) throws Exception {
-    return mapper.writeValueAsString(Map.of("login",login,"name","New Admin","password",password,"role","SUPER_ADMIN"));
+    return mapper.writeValueAsString(Map.of("login",login,"name","New Admin","password",password,"role","PROMOTER_MANAGER"));
   }
 
   @Test void adminSetsPresenceIntervalAndPromoterReceivesIt() throws Exception {
@@ -74,14 +76,14 @@ class AdminManagementTest {
         db.update("UPDATE app_users SET role='PROMOTER',promoter_id='promoter' WHERE id='owner'"));
   }
 
-  @Test void superAdminListsAndCreatesRegularAdminsWithoutExposingCredentials() throws Exception {
+  @Test void superAdminListsAndCreatesManagersWithoutExposingCredentials() throws Exception {
     String auth=bearer("suraj");
     mvc.perform(get("/api/v1/admin/admins").header("Authorization",auth))
         .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(2))
         .andExpect(jsonPath("$[*].password_hash").doesNotExist());
     mvc.perform(post("/api/v1/admin/admins").header("Authorization",auth).contentType(MediaType.APPLICATION_JSON)
         .content(body("new-admin","a-long-initial-password")))
-        .andExpect(status().isOk()).andExpect(jsonPath("$.role").value("ADMIN"))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.role").value("PROMOTER_MANAGER"))
         .andExpect(jsonPath("$.password").doesNotExist());
     assertTrue(encoder.matches("a-long-initial-password",db.queryForObject("SELECT password_hash FROM app_users WHERE login='new-admin'",String.class)));
     assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM super_admins",Integer.class));
@@ -116,6 +118,49 @@ class AdminManagementTest {
     mvc.perform(post("/api/v1/auth/admin/login").contentType(MediaType.APPLICATION_JSON)
         .content(mapper.writeValueAsString(Map.of("username","suraj","password",PASSWORD))))
         .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value("SUPER_ADMIN"));
+  }
+
+  @Test void superAdminCannotCreateAdditionalAdministrators() throws Exception {
+    String owner = bearer("suraj");
+    for (String role : new String[]{"ADMIN", "SUPER_ADMIN", ""}) {
+      mvc.perform(post("/api/v1/admin/admins").header("Authorization", owner)
+          .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of(
+              "login", "new-admin", "name", "New Admin", "password", PASSWORD, "role", role))))
+          .andExpect(status().isBadRequest());
+    }
+    mvc.perform(post("/api/v1/admin/admins").header("Authorization", owner)
+        .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of(
+            "login", "new-admin", "name", "New Admin", "password", PASSWORD))))
+        .andExpect(status().isBadRequest());
+    assertEquals(3, db.queryForObject("SELECT COUNT(*) FROM app_users", Integer.class));
+  }
+
+  @Test void managerAccountsCanSignInAndAccessOnlyTheirOperations() throws Exception {
+    String owner = bearer("suraj");
+    for (String role : new String[]{"PROMOTER_MANAGER", "INVENTORY_MANAGER"}) {
+      String login = role.toLowerCase();
+      mvc.perform(post("/api/v1/admin/admins").header("Authorization", owner)
+          .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of(
+              "login", login, "name", role, "password", PASSWORD, "role", role))))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.role").value(role));
+      mvc.perform(post("/api/v1/auth/admin/login").contentType(MediaType.APPLICATION_JSON)
+          .content(mapper.writeValueAsString(Map.of("username", login, "password", PASSWORD))))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value(role));
+      String auth = bearer(login);
+      boolean promoter = role.equals("PROMOTER_MANAGER");
+      for (String route : new String[]{"admins", "sales", "inventory-management/snapshot", promoter ? "categories" : "promoters", promoter ? "kiosk-stock-history?productId=missing&locationId=missing&from=2026-12-01&to=2026-12-02" : "attendance"})
+        mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isForbidden());
+      for (String route : new String[]{"products", "locations", promoter ? "promoters" : "categories"})
+        mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isOk());
+      mvc.perform(delete("/api/v1/admin/" + (promoter ? "products" : "promoters") + "/missing")
+          .header("Authorization", auth)).andExpect(status().isForbidden());
+      assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM audit_events WHERE actor_role=? AND action='SIGN_IN'", Integer.class, role));
+    }
+    mvc.perform(get("/api/v1/admin/admins").header("Authorization", owner))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(4));
+    mvc.perform(get("/api/v1/admin/inventory-management/snapshot").header("Authorization", owner))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.office.stocks").isArray())
+        .andExpect(jsonPath("$.products").isArray());
   }
 
   @Test void existingSessionRefreshesIntoNewRoleAndRejectsStalePrivileges() {

@@ -58,7 +58,7 @@ class CategoryMasterController {
   CategoryMasterController(CategoryMasterService categories, AuditEvents audit) { this.categories = categories; this.audit = audit; }
 
   private Principal requireAdmin(HttpServletRequest request) {
-    if (!(request.getAttribute("principal") instanceof Principal principal) || !AccessRoles.isAdmin(principal.role()))
+    if (!(request.getAttribute("principal") instanceof Principal principal) || !AccessRoles.isInventoryManager(principal.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
     return principal;
   }

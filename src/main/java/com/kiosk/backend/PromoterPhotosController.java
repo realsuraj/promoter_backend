@@ -95,7 +95,7 @@ class PromoterPhotosController {
   @GetMapping("/admin/promoter-photos")
   GalleryPage gallery(HttpServletRequest request, @RequestParam(required = false) String kind,
                       @RequestParam(required = false) UUID before) {
-    if (!AccessRoles.isAdmin(actor(request).role())) throw forbidden();
+    if (!AccessRoles.isPromoterManager(actor(request).role())) throw forbidden();
     return page(kind, before, null);
   }
 
@@ -137,7 +137,7 @@ class PromoterPhotosController {
                                  @RequestParam(defaultValue = "false") boolean thumbnail) {
     Principal actor = actor(request);
     Photo photo = find(id);
-    if (!AccessRoles.isAdmin(actor.role()) && !photo.promoterId().equals(actor.promoterId())) throw missing();
+    if (!AccessRoles.isPromoterManager(actor.role()) && !photo.promoterId().equals(actor.promoterId())) throw missing();
     var path = files.path(photo.kind(), id, thumbnail);
     if (!Files.isRegularFile(path)) throw missing();
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG)

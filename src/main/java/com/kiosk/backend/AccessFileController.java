@@ -19,7 +19,7 @@ class AccessFileController {
   @Transactional @PostMapping("/{id}/access-file")
   Map<String, Object> issue(HttpServletRequest request, @PathVariable String id, @RequestBody IssueRequest body) {
     Principal principal = (Principal) request.getAttribute("principal");
-    if (principal == null || !AccessRoles.isAdmin(principal.role())) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
+    if (principal == null || !AccessRoles.isPromoterManager(principal.role())) throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required");
     try {
       var file = service.issue(id, body.password(), body.productIds());
       audit.record(principal, AuditEvents.Action.EXPORT, AuditEvents.Resource.LOGIN_CSV, id, "Promoter login CSV",

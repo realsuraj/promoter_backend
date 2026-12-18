@@ -57,7 +57,7 @@ class AdminSessionController {
   }
 
   private void requireAdmin(Map<String,Object> result) {
-    if (!(result.get("user") instanceof Map<?,?> user) || !AccessRoles.isAdmin(Objects.toString(user.get("role"),"")))
+    if (!(result.get("user") instanceof Map<?,?> user) || !AccessRoles.isStaff(Objects.toString(user.get("role"),"")))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Administrator access required.");
   }
 

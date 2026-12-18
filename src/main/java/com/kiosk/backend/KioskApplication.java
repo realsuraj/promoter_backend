@@ -80,7 +80,7 @@ class TokenService {
     var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
     if (accountIds.isEmpty() || password == null)
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN') OR p.status='Active')",accountIds.get(0));
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
     return tokens(p);
@@ -183,6 +183,12 @@ class ApiController {
   private final AuditEvents audit;
   ApiController(JdbcTemplate db,TokenService tokens,BCryptPasswordEncoder encoder,LocationEvidenceService locationEvidence,AuditEvents audit){this.db=db;this.tokens=tokens;this.encoder=encoder;this.locationEvidence=locationEvidence;this.productPricing=new ProductPricingService(db);this.coordinateRequests=new PromoterCoordinateRequests(db,audit);this.audit=audit;}
   private Principal user(HttpServletRequest r){return (Principal)r.getAttribute("principal");}
+  private Principal requireStaff(HttpServletRequest request, java.util.function.Predicate<String> allowed) {
+    Principal principal = user(request);
+    if (principal == null || !allowed.test(principal.role()))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Insufficient role");
+    return principal;
+  }
   private Principal require(HttpServletRequest r,String role){Principal p=user(r);if(p==null||!("ADMIN".equals(role)?AccessRoles.isAdmin(p.role()):p.role().equals(role)))throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Insufficient role");return p;}
   private Map<String,Object> one(String sql,Object... args){var rows=db.queryForList(sql,args);if(rows.isEmpty())throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Record not found");return rows.get(0);}
   private List<Map<String,Object>> all(String sql,Object... args){return db.queryForList(sql,args);}
@@ -194,7 +200,7 @@ class ApiController {
   @Transactional @PostMapping("/auth/change-password") Map<String,Object> change(HttpServletRequest r,@RequestBody Map<String,String>b){
     Principal p=user(r);
     tokens.changePassword(p,b.get("currentPassword"),b.get("newPassword"));
-    if (AccessRoles.isAdmin(p.role())) audit.record(p,CHANGE_PASSWORD,ADMIN,p.id(),p.name(),Map.of());
+    if (AccessRoles.isStaff(p.role())) audit.record(p,CHANGE_PASSWORD,ADMIN,p.id(),p.name(),Map.of());
     return tokens.login(p.login(),b.get("newPassword"));
   }
 
@@ -366,15 +372,23 @@ class ApiController {
     return products;
   }
 
+  @Transactional(readOnly=true, isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+  @GetMapping("/admin/inventory-management/snapshot")
+  Map<String,Object> inventorySnapshot(HttpServletRequest request) {
+    require(request,"SUPER_ADMIN");
+    return Map.of("products", adminProducts(null), "locations", all("SELECT id,name FROM locations ORDER BY name"),
+        "office", BackOfficeInventoryController.readInventory(db));
+  }
+
   @GetMapping("/admin/products")
   List<Map<String,Object>> productsForAdmin(HttpServletRequest request) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isStaff);
     return adminProducts(null);
   }
 
   @GetMapping("/admin/locations")
   List<Map<String,Object>> locations(HttpServletRequest request) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isStaff);
     return all("SELECT id,name FROM locations ORDER BY name");
   }
 
@@ -387,7 +401,7 @@ class ApiController {
 
   @GetMapping("/admin/promoters")
   List<Map<String,Object>> promoters(HttpServletRequest request) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isPromoterManager);
     var promoters = all(PROMOTER_FIELDS + " ORDER BY name");
     var pending = coordinateRequests.pendingByPromoter();
     for (var promoter : promoters) {
@@ -453,7 +467,7 @@ class ApiController {
       @RequestParam(required=false) @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate from,
       @RequestParam(required=false) @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate to,
       @RequestParam(required=false) String promoterId) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isPromoterManager);
     LocalDate until=to==null ? LocalDate.now(ZoneId.of("Asia/Kolkata")) : to;
     return new AttendanceDayService(db).days(from==null ? until.minusDays(6) : from,until,promoterId);
   }
@@ -464,7 +478,7 @@ class ApiController {
       @RequestParam String locationId,
       @RequestParam @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate from,
       @RequestParam @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate to) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isInventoryManager);
     if (to.isBefore(from) || java.time.temporal.ChronoUnit.DAYS.between(from,to) >= 366)
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select a date range of up to 366 days.");
     var zone = ZoneId.of("Asia/Kolkata");
@@ -496,7 +510,7 @@ class ApiController {
   @GetMapping("/admin/attendance/{promoterId}/{day}")
   Map<String,Object> attendanceDetails(HttpServletRequest request,@PathVariable String promoterId,
       @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
-    require(request,"ADMIN");
+    requireStaff(request, AccessRoles::isPromoterManager);
     return new AttendanceDayService(db).detail(promoterId,day);
   }
 
@@ -505,7 +519,7 @@ class ApiController {
   @ResponseStatus(HttpStatus.NO_CONTENT)
   void deleteAttendance(HttpServletRequest request,@PathVariable String promoterId,
       @PathVariable @org.springframework.format.annotation.DateTimeFormat(iso=org.springframework.format.annotation.DateTimeFormat.ISO.DATE) LocalDate day) {
-    Principal actor=require(request,"ADMIN");
+    Principal actor=requireStaff(request, AccessRoles::isPromoterManager);
     var deleted=new AttendanceDayService(db).deleteEvidence(promoterId,day);
     if(deleted.gpsFixes()+deleted.punches()>0) {
       String name=db.queryForObject("SELECT name FROM promoters WHERE id=?",String.class,promoterId);
@@ -516,7 +530,7 @@ class ApiController {
 
   @Transactional @PostMapping("/admin/products")
   Map<String,Object> addProduct(HttpServletRequest request,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     String id = id();
     productPricing.save(id,body,true);
     var product = adminProduct(id);
@@ -526,7 +540,7 @@ class ApiController {
 
   @Transactional @PatchMapping("/admin/products/{id}")
   Map<String,Object> editProduct(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     one("SELECT id FROM products WHERE id=? FOR UPDATE",id);
     var before = productFields(adminProduct(id));
     productPricing.save(id,body,false);
@@ -554,7 +568,7 @@ class ApiController {
 
   @Transactional @PatchMapping("/admin/products/{id}/stock")
   Map<String,Object> editProductStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     one("SELECT id FROM products WHERE id=? FOR UPDATE",id);
     if (!(body.get("stocks") instanceof List<?> requested) || requested.isEmpty())
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a location and stock quantity.");
@@ -593,7 +607,7 @@ class ApiController {
 
   @Transactional @PatchMapping("/admin/products/{id}/minimum-stock")
   Map<String,Object> editProductMinimumStock(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     var before = one("""
         SELECT minimum_stock AS "minimumStock",back_office_minimum_stock AS "backOfficeMinimumStock",
                total_minimum_stock AS "totalMinimumStock"
@@ -615,7 +629,7 @@ class ApiController {
 
   @Transactional @DeleteMapping("/admin/products/{id}")
   void delProduct(HttpServletRequest request,@PathVariable String id) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     var row = all("SELECT id FROM products WHERE id=? FOR UPDATE",id);
     if (row.isEmpty()) return;
     var product = adminProduct(id);
@@ -633,7 +647,7 @@ class ApiController {
 
   @Transactional @PostMapping("/admin/locations")
   Map<String,Object> addLocation(HttpServletRequest request,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isStaff);
     String name = locationName(body);
     String id = id();
     try { db.update("INSERT INTO locations(id,name) VALUES(?,?)",id,name); }
@@ -684,7 +698,7 @@ class ApiController {
 
   @Transactional @PostMapping("/admin/promoters")
   Map<String,Object> addPromoter(HttpServletRequest request,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isPromoterManager);
     var promoter = savePromoter(id(),body,true);
     auditPromoter(actor,CREATE,Map.of(),promoter);
     return promoter;
@@ -692,7 +706,7 @@ class ApiController {
 
   @Transactional @PatchMapping("/admin/promoters/{id}")
   Map<String,Object> editPromoter(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isPromoterManager);
     one("SELECT id FROM promoters WHERE id=? FOR UPDATE",id);
     var before = one(PROMOTER_FIELDS + " WHERE id=?",id);
     var fields = new HashMap<>(before);
@@ -714,13 +728,13 @@ class ApiController {
   @Transactional @PatchMapping("/admin/promoters/{id}/kiosk-coordinate-requests/{requestId}")
   Map<String,String> reviewKioskCoordinates(HttpServletRequest request,@PathVariable String id,@PathVariable String requestId,
       @RequestBody PromoterCoordinateRequests.Review review) {
-    return coordinateRequests.review(require(request,"ADMIN"),id,requestId,review);
+    return coordinateRequests.review(requireStaff(request, AccessRoles::isPromoterManager),id,requestId,review);
   }
 
   @Transactional @PatchMapping("/admin/promoters/{id}/password")
   @ResponseStatus(HttpStatus.NO_CONTENT)
   void setPromoterPassword(HttpServletRequest request, @PathVariable String id, @RequestBody Map<String,Object> body) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isPromoterManager);
     String password = validPromoterPassword(body.get("password"));
     var promoter = one("SELECT employee_code,name FROM promoters WHERE id=? FOR UPDATE",id);
     var accounts = db.queryForList("SELECT id FROM app_users WHERE promoter_id=? AND role='PROMOTER'",String.class,id);
@@ -815,7 +829,7 @@ class ApiController {
   private static String validZone(Object raw){String zone=Objects.toString(raw,"Asia/Kolkata");try{ZoneId.of(zone);return zone;}catch(DateTimeException error){throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Shift timezone must be a valid IANA timezone.");}}
   @Transactional @DeleteMapping("/admin/promoters/{id}")
   void delPromoter(HttpServletRequest request, @PathVariable String id) {
-    Principal actor = require(request,"ADMIN");
+    Principal actor = requireStaff(request, AccessRoles::isPromoterManager);
     one("SELECT id FROM promoters WHERE id=? FOR UPDATE",id);
     var before = one(PROMOTER_FIELDS + " WHERE id=?",id);
     try {
