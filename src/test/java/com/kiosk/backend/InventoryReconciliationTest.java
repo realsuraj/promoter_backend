@@ -85,6 +85,43 @@ class InventoryReconciliationTest {
         .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(false));
   }
 
+  @Test void rangeAggregatesMovementsAcrossDaysAndKeepsEveryCountDiscrepancy() throws Exception {
+    LocalDate from = today.minusDays(2), to = today.minusDays(1);
+    var start = from.atStartOfDay(zone).toOffsetDateTime();
+    db.update("UPDATE kiosk_inventory_tracking SET started_at=?",start.minusDays(1));
+    db.update("UPDATE kiosk_inventory_movements SET occurred_at=? WHERE kind='OPENING'",start.minusDays(1));
+    db.update("""
+        INSERT INTO kiosk_stock_history(product_id,location_id,observed_at,balance) VALUES
+        ('pack','kiosk',?,100),('pack','kiosk',?,87),('pack','kiosk',?,100),('pack','kiosk',?,999)
+        """,start.minusHours(1),start.plusHours(10),start.plusDays(1).plusHours(10),start.plusDays(2));
+    db.update("""
+        INSERT INTO kiosk_inventory_movements(product_id,location_id,occurred_at,kind,delta) VALUES
+        ('pack','kiosk',?,'INWARD',50),('pack','kiosk',?,'SALE',-60),
+        ('pack','kiosk',?,'INWARD',20),('pack','kiosk',?,'SALE',-10),('pack','kiosk',?,'SALE',-999)
+        """, start.plusHours(2),start.plusHours(3),start.plusDays(1).plusHours(2),start.plusDays(1).plusHours(3),start.plusDays(2));
+    db.update("""
+        INSERT INTO kiosk_inventory_movements(product_id,location_id,occurred_at,kind,delta,expected_count,physical_count,actor_login) VALUES
+        ('pack','kiosk',?,'COUNT',-3,90,87,'staff'),('pack','kiosk',?,'COUNT',3,97,100,'staff'),
+        ('pack','kiosk',?,'COUNT',0,100,100,'manager')
+        """,start.plusHours(9),start.plusDays(1).plusHours(8),start.plusDays(1).plusHours(9));
+    mvc.perform(get(REPORT).param("from",from.toString()).param("to",to.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.partial").value(false))
+        .andExpect(jsonPath("$.rows[0].opening").value(100)).andExpect(jsonPath("$.rows[0].inward").value(70))
+        .andExpect(jsonPath("$.rows[0].salesOutward").value(70)).andExpect(jsonPath("$.rows[0].expectedClosing").value(100))
+        .andExpect(jsonPath("$.rows[0].systemClosing").value(100)).andExpect(jsonPath("$.rows[0].tallyAdjustment").value(0))
+        .andExpect(jsonPath("$.rows[0].countEvents").value(3)).andExpect(jsonPath("$.rows[0].countVariances").value(2))
+        .andExpect(jsonPath("$.rows[0].latestTally.variance").value(0)).andExpect(jsonPath("$.rows[0].unexplainedDifference").value(0));
+    mvc.perform(get("/api/v1/admin/inventory-dashboard/reconciliation").param("from",from.toString()).param("to",to.toString())
+        .param("locationId","kiosk").requestAttr("principal",MANAGER)).andExpect(status().isOk())
+        .andExpect(jsonPath("$.rows[0].countVariances").value(2));
+    mvc.perform(get(REPORT).param("from",to.toString()).param("to",from.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isBadRequest());
+    mvc.perform(get(REPORT).param("from",from.toString()).param("to",today.plusDays(1).toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isBadRequest());
+    mvc.perform(get(REPORT).param("from",from.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isBadRequest());
+  }
+
   @Test void pastDayUsesOpeningAndClosingHistoryInsteadOfCurrentBalance() throws Exception {
     var date = today.minusDays(1);
     var start = date.atStartOfDay(zone).toOffsetDateTime();

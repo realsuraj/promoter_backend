@@ -22,45 +22,66 @@ class InventoryReconciliationController {
   record Tally(int expected, int physical, int variance, String actor, OffsetDateTime at) {}
   record Row(String productId, String name, String sku, long opening, long inward, long salesOutward,
       long reversals, long adjustments, long expectedClosing, long tallyAdjustment, long systemClosing,
-      long unexplainedDifference, Tally latestTally) {}
-  record Report(LocalDate date, OffsetDateTime trackingStartedAt, boolean available, boolean partial, List<Row> rows) {}
+      long unexplainedDifference, long countEvents, long countVariances, Tally latestTally) {}
+  record Report(LocalDate date, LocalDate from, LocalDate to, OffsetDateTime trackingStartedAt, boolean available, boolean partial, List<Row> rows) {}
 
   @GetMapping("/inventory-management/reconciliation")
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-  Report report(HttpServletRequest request, @RequestParam LocalDate date, @RequestParam String locationId) {
+  Report report(HttpServletRequest request, @RequestParam(required = false) LocalDate date,
+      @RequestParam(required = false) LocalDate from, @RequestParam(required = false) LocalDate to, @RequestParam String locationId) {
     if (!(request.getAttribute("principal") instanceof Principal actor) || !"SUPER_ADMIN".equals(actor.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Only the super admin can view inventory reconciliation.");
-    return buildReport(date,locationId);
+    return buildReport(date,from,to,locationId);
   }
 
   @GetMapping("/inventory-dashboard/reconciliation")
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
-  Report managerReport(HttpServletRequest request, @RequestParam LocalDate date, @RequestParam String locationId) {
+  Report managerReport(HttpServletRequest request, @RequestParam(required = false) LocalDate date,
+      @RequestParam(required = false) LocalDate from, @RequestParam(required = false) LocalDate to, @RequestParam String locationId) {
     if (!(request.getAttribute("principal") instanceof Principal actor) || !AccessRoles.isInventoryManager(actor.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Inventory manager access required.");
-    return buildReport(date,locationId);
+    return buildReport(date,from,to,locationId);
   }
 
-  private Report buildReport(LocalDate date, String locationId) {
+  private Report buildReport(LocalDate date, LocalDate from, LocalDate to, String locationId) {
     var now = OffsetDateTime.now(ZONE);
-    if (date.isAfter(now.toLocalDate())) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select today or a past date.");
+    // Support deployed clients which still request a single date.
+    if (date != null && from == null && to == null) {
+      from = date;
+      to = date;
+    } else if (date != null || from == null || to == null) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide both from and to dates.");
+    }
+    if (to.isBefore(from) || to.isAfter(now.toLocalDate()))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose an ordered date range ending today or earlier.");
+    LocalDate singleDate = from.equals(to) ? from : null;
     if (db.queryForObject("SELECT COUNT(*) FROM locations WHERE id=?", Integer.class, locationId) == 0)
       throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Location not found.");
     var started = db.queryForObject("SELECT started_at FROM kiosk_inventory_tracking WHERE id=1", OffsetDateTime.class);
-    var start = date.atStartOfDay(ZONE).toOffsetDateTime();
-    var end = date.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
-    if (!end.isAfter(started)) return new Report(date, started, false, false, List.of());
+    var start = from.atStartOfDay(ZONE).toOffsetDateTime();
+    var end = to.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
+    if (!end.isAfter(started)) return new Report(singleDate,from,to,started,false,false,List.of());
     boolean partial = start.isBefore(started);
     var opening = partial ? baseline(locationId) : historyBalances(locationId, start);
-    var closing = date.equals(now.toLocalDate()) ? currentBalances(locationId) : historyBalances(locationId,end);
+    var closing = to.equals(now.toLocalDate()) ? currentBalances(locationId) : historyBalances(locationId,end);
 
     var movements = new HashMap<String, Map<String,Long>>();
+    var countEvents = new HashMap<String,Long>();
+    var countVariances = new HashMap<String,Long>();
     db.query("""
-        SELECT product_id,kind,SUM(delta) AS delta FROM kiosk_inventory_movements
+        SELECT product_id,kind,SUM(delta) AS delta,COUNT(*) AS entries,
+               SUM(CASE WHEN delta<>0 THEN 1 ELSE 0 END) AS nonzero_entries
+        FROM kiosk_inventory_movements
         WHERE location_id=? AND kind <> 'OPENING' AND occurred_at >= ? AND occurred_at < ?
         GROUP BY product_id,kind
-        """, rs -> { movements.computeIfAbsent(rs.getString("product_id"), ignored -> new HashMap<>())
-            .put(rs.getString("kind"),rs.getLong("delta")); }, locationId, partial ? started : start,end);
+        """, rs -> {
+      String productId = rs.getString("product_id"), kind = rs.getString("kind");
+      movements.computeIfAbsent(productId, ignored -> new HashMap<>()).put(kind,rs.getLong("delta"));
+      if ("COUNT".equals(kind)) {
+        countEvents.put(productId,rs.getLong("entries"));
+        countVariances.put(productId,rs.getLong("nonzero_entries"));
+      }
+    }, locationId, partial ? started : start,end);
     var tallies = new HashMap<String,Tally>();
     db.query("""
         SELECT product_id,expected_count,physical_count,actor_login,occurred_at FROM (
@@ -95,10 +116,10 @@ class InventoryReconciliationController {
       long expected = initial + inward - sales + reversals + adjustments;
       long actual = closing.getOrDefault(id,0L);
       rows.add(new Row(id,product.get("name").toString(),product.get("sku").toString(),initial,inward,sales,reversals,
-          adjustments,expected,count,actual,actual-expected-count,tallies.get(id)));
+          adjustments,expected,count,actual,actual-expected-count,countEvents.getOrDefault(id,0L),countVariances.getOrDefault(id,0L),tallies.get(id)));
     }
     rows.sort(Comparator.comparing(Row::name).thenComparing(Row::productId));
-    return new Report(date,started,true,partial,rows);
+    return new Report(singleDate,from,to,started,true,partial,rows);
   }
 
   private Map<String,Long> baseline(String location) {
