@@ -18,6 +18,8 @@ import java.io.ByteArrayOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -81,6 +83,27 @@ class PromoterPhotosTest {
     var invalid = new MockMultipartFile("file", "fake.jpg", "image/jpeg", new byte[]{0, 1, 2});
     assertEquals(400, assertThrows(ResponseStatusException.class,
         () -> transactions.execute(status -> photos.upload(promoter, invalid, upload))).getStatusCode().value());
+  }
+
+  @Test void matchesPunchPhotoOnlyToItsOwnersSyncedAttendance() {
+    String punchId = UUID.randomUUID().toString();
+    var upload = new PromoterPhotosController.Submission(punchId, "PUNCH_IN", "GALLERY", null,
+        null, null, null, null, null);
+    var photo = transactions.execute(status -> photos.upload(promoter, image, upload));
+    assertEquals(photo, transactions.execute(status -> photos.upload(promoter, image, upload)));
+
+    var date = LocalDate.of(2026, 1, 5);
+    var attendance = new AttendanceDayService(db);
+    assertTrue(attendance.days(date, date, "owner").isEmpty());
+    db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES ('other','E2','Other owner','kiosk')");
+    var punch = Map.of("presenceId", punchId, "locationId", "kiosk", "checkedInAt", "2026-01-05T09:00:00Z");
+    assertTrue(new PromoterPunches(db).save("other", punch));
+    assertNull(attendance.detail("other", date).get("punchInPhotoUrl"));
+    assertTrue(new PromoterPunches(db).save("owner", punch));
+    assertEquals(photo.imageUrl(), attendance.days(date, date, "owner").get(0).get("punchInPhotoUrl"));
+    assertEquals(200, photos.image(admin, UUID.fromString(photo.id()), true).getStatusCode().value());
+    transactions.executeWithoutResult(status -> attendance.deleteEvidence("owner", date));
+    assertTrue(attendance.days(date, date, "owner").isEmpty());
   }
 
   @Test void promoterGalleryOnlyListsOwnPhotosAndRejectsAnotherOwnersCursor() throws Exception {

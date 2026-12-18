@@ -80,7 +80,7 @@ class TokenService {
     var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
     if (accountIds.isEmpty() || password == null)
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER') OR p.status='Active')",accountIds.get(0));
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
     return tokens(p);
@@ -165,13 +165,22 @@ class AuthFilter extends OncePerRequestFilter {
     return !path.startsWith("/api/v1/") || path.matches("/api/v1/auth/(admin/)?(login|refresh|logout)")
         || "OPTIONS".equals(request.getMethod())
         || (get && (path.matches("/api/v1/auth/admin/backup-download/[a-f0-9-]{36}")
-            || UploadedBackupController.DOWNLOAD_PATH.equals(path) || UploadedBackupController.SAFETY_DOWNLOAD_PATH.equals(path)))
+            || FinanceController.DOWNLOAD_PATH.equals(path) || UploadedBackupController.DOWNLOAD_PATH.equals(path) || UploadedBackupController.SAFETY_DOWNLOAD_PATH.equals(path)))
         || ((get || "POST".equals(request.getMethod())) && UploadedBackupController.PATH.equals(path))
         || ("POST".equals(request.getMethod()) && UploadedBackupController.RESTORE_PATH.equals(path));
   }
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
-    if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}req.setAttribute("principal",p);chain.doFilter(req,res);
+    if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}
+    String path = req.getRequestURI();
+    if (AccessRoles.FINANCE.equals(p.role()) && !path.startsWith("/api/v1/admin/finance/")
+        && !"/api/v1/auth/change-password".equals(path)) {
+      res.setStatus(403);
+      res.setContentType("application/json");
+      res.getWriter().write("{\"error\":\"This account only has finance access\"}");
+      return;
+    }
+    req.setAttribute("principal",p);chain.doFilter(req,res);
   }
 }
 
@@ -201,7 +210,7 @@ class ApiController {
   @Transactional @PostMapping("/auth/change-password") Map<String,Object> change(HttpServletRequest r,@RequestBody Map<String,String>b){
     Principal p=user(r);
     tokens.changePassword(p,b.get("currentPassword"),b.get("newPassword"));
-    if (AccessRoles.isStaff(p.role())) audit.record(p,CHANGE_PASSWORD,ADMIN,p.id(),p.name(),Map.of());
+    if (AccessRoles.canUseAdminSession(p.role())) audit.record(p,CHANGE_PASSWORD,ADMIN,p.id(),p.name(),Map.of());
     return tokens.login(p.login(),b.get("newPassword"));
   }
 

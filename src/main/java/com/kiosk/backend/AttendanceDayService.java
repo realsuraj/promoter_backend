@@ -135,7 +135,10 @@ final class AttendanceDayService {
       if(key!=null) groups.get(key).add(sample);
     }
     var reports=db.queryForList("""
-        SELECT r.* FROM presence_reports r JOIN attendance_days d ON d.id=r.attendance_day_id
+        SELECT r.*, p.image_url AS punch_in_photo_url
+        FROM presence_reports r JOIN attendance_days d ON d.id=r.attendance_day_id
+        LEFT JOIN promoter_photos p ON p.promoter_id=r.promoter_id AND p.upload_id=r.source_presence_id
+          AND p.kind='PUNCH_IN'
         WHERE d.work_date>=? AND d.work_date<=? AND r.deleted_at IS NULL
         """ + (promoterId==null ? "" : " AND d.promoter_id=?") + " ORDER BY r.checked_in_at,r.id",
         promoterId==null ? dateRange : new Object[]{dateRange[0],dateRange[1],promoterId});
@@ -256,6 +259,8 @@ final class AttendanceDayService {
     var work=workTime(samples,reports);
     result.put("workMinutes",work.minutes());
     result.put("firstPunchInAt",work.firstPunch()==null ? null : work.firstPunch().toString());
+    result.put("punchInPhotoUrl",reports.stream().map(r -> r.get("punch_in_photo_url"))
+        .filter(Objects::nonNull).findFirst().orElse(null));
     // Older mobile builds still read the original attendance total fields.
     result.put("verifiedMinutes",recorded);result.put("verifiedSeconds",recorded*60);
     result.put("overtimeMinutes",overtime);result.put("unverifiedOvertimeMinutes",0);

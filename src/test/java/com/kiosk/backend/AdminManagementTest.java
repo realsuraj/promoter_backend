@@ -42,7 +42,7 @@ class AdminManagementTest {
     TestDatabaseSchema.populateInventoryAudit(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__manager_roles.sql")).execute(source);
     tokens=new TokenService("super-admin-tests-stable-signing-key-32-characters",db,encoder);
-    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class)),new AdminSessionController(tokens,new AuditEvents(db,mapper)),
+    mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class),tokens),new AdminSessionController(tokens,new AuditEvents(db,mapper)),
         new ApiController(db,tokens,encoder,new LocationEvidenceService(db),mock(AuditEvents.class)),
         new CategoryMasterController(new CategoryMasterService(db),mock(AuditEvents.class))).addFilters(new AuthFilter(tokens)).build();
   }
