@@ -72,16 +72,15 @@ services:
       PGUSER: ${UDI_DB_USER:?Set the UDI database role}
       PGPASSWORD: ${UDI_DB_PASSWORD:?Set the UDI database role password}
       PGCONNECT_TIMEOUT: '10'
-      BACKUP_RETENTION_DAYS: ${UDI_BACKUP_RETENTION_DAYS:-7}
     volumes:
       - ./backup.sh:/opt/udi/backup.sh:ro
       - type: bind
-        source: ${UDI_BACKUP_DIR:?Set the Kiosk backup directory}
+        source: ${UDI_BACKUP_DIR:?Set the UDI backup directory}
         target: /backups
         bind:
           create_host_path: false
     healthcheck:
-      test: [CMD-SHELL, 'test -n "$$(find /backups -maxdepth 1 -type f -name "udi-*.dump" -mmin -125 -print -quit)"']
+      test: [CMD-SHELL, 'test -n "$$(find /backups -maxdepth 1 -type f -name "udi-????????T??????Z.dump" -mmin -540 -print -quit)"']
       interval: 5m
       timeout: 5s
       retries: 2

@@ -23,7 +23,7 @@ UDI_BACKUP_DIR=/srv/udi/backups
 # UDI_ADMIN_PASSWORD=
 ```
 
-The release takes a schema backup before Spring Boot starts Flyway. A worker then takes hourly schema backups, retaining seven days by default. Super admins can also create a downloadable ZIP of the `udi_management` schema and uploaded photos from **Administration → Backup**. The backend stages the ZIP in the existing state volume and expires it after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
+The release takes a schema backup before Spring Boot starts Flyway. The worker takes a backup in each eight-hour UTC window and keeps at most three SQL dumps from the preceding 24 hours, including release backups. The dumps are under `/srv/udi/backups`. Promoter photos are under `/srv/udi/images`. Super admins can use **Administration → Backup → Create full backup** to download a ZIP containing database records and photos. The download expires after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
 
 Bring the backend up before the first website release. The website at `https://udiadmin.udiservice.com` reaches it as `udi-backend:8080` on the shared Docker network. The [backend Nginx virtual host](host-nginx.conf) routes `https://backenduidadmin.udiservice.com` to `127.0.0.1:18444`. The public API base URL is `https://backenduidadmin.udiservice.com/api/v1`. Keep the old `backend.resolvepro.in` virtual host active while installed mobile versions still use it.
 
@@ -58,4 +58,4 @@ java -jar udi-backend.jar restore-backup /secure/udi-backup.zip /srv/udi/recover
 
 The command uses Flyway to rebuild the archived schema version and loads the table data in a single transaction. If a restore fails after Flyway runs, provision another empty recovery database and use an unused image path for the retry. After a successful restore, configure the recovery backend to use the recovered database and photo directory. Verify sign-in, sales, inventory, attendance, and photo access before switching traffic.
 
-Earlier ZIPs containing `database.dump` and hourly server `.dump` archives use PostgreSQL's native archive format. Restore those with PostgreSQL's `pg_restore` to a separate empty database.
+Earlier ZIPs containing `database.dump` and the rotating server `.dump` archives use PostgreSQL's native archive format. Restore those with PostgreSQL's `pg_restore` to a separate empty database.
