@@ -150,6 +150,8 @@ class AdminManagementTest {
       boolean promoter = role.equals("PROMOTER_MANAGER");
       for (String route : new String[]{"admins", "sales", "inventory-management/snapshot", promoter ? "categories" : "promoters", promoter ? "kiosk-stock-history?productId=missing&locationId=missing&from=2026-12-01&to=2026-12-02" : "attendance"})
         mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isForbidden());
+      mvc.perform(get("/api/v1/admin/inventory-dashboard/snapshot").header("Authorization", auth))
+          .andExpect(promoter ? status().isForbidden() : status().isOk());
       for (String route : new String[]{"products", "locations", promoter ? "promoters" : "categories"})
         mvc.perform(get("/api/v1/admin/" + route).header("Authorization", auth)).andExpect(status().isOk());
       mvc.perform(delete("/api/v1/admin/" + (promoter ? "products" : "promoters") + "/missing")
