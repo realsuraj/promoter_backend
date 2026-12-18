@@ -56,7 +56,7 @@ services:
     restart: unless-stopped
     user: '10001:10001'
     read_only: true
-    tmpfs: [/tmp]
+    tmpfs: [/tmp, /var/lib/postgresql/data]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     logging:
