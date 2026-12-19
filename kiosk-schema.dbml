@@ -23,7 +23,7 @@ Table app_users {
   }
 
   checks {
-    `((((role)::text = ANY ((ARRAY['ADMIN'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[])) AND (promoter_id IS NULL)) OR (((role)::text = 'PROMOTER'::text) AND (promoter_id IS NOT NULL)))` [name: 'app_users_check']
+    `((((role)::text = ANY ((ARRAY['ADMIN'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying, 'ASM'::character varying])::text[])) AND (promoter_id IS NULL)) OR (((role)::text = 'PROMOTER'::text) AND (promoter_id IS NOT NULL)))` [name: 'app_users_check']
     `(TRIM(BOTH FROM login) <> ''::text)` [name: 'app_users_login_check']
   }
 }
@@ -91,7 +91,7 @@ Table audit_events {
   }
 
   checks {
-    `((actor_role)::text = ANY ((ARRAY['ADMIN'::character varying, 'SUPER_ADMIN'::character varying, 'PROMOTER'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[]))` [name: 'audit_events_actor_role_check']
+    `((actor_role)::text = ANY ((ARRAY['ADMIN'::character varying, 'SUPER_ADMIN'::character varying, 'PROMOTER'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying, 'ASM'::character varying])::text[]))` [name: 'audit_events_actor_role_check']
     `((outcome)::text = ANY ((ARRAY['SUCCEEDED'::character varying, 'FAILED'::character varying])::text[]))` [name: 'audit_events_outcome_check']
   }
 
@@ -699,6 +699,35 @@ Table notification_low_stock {
 // Finance department
 // A Super Admin creates Finance accounts in Admins. Finance, Admin and Super Admin can access the Finance dashboard and export finance entries.
 // Dashboard data flow: finance_entries -> finance_daily -> Finance dashboard.
+
+Table field_ops.counters {
+  tracker varchar(12) [pk]
+  last_number integer [not null, default: 0]
+}
+
+Table field_ops.activities {
+  tracker varchar(12) [not null, ref: > field_ops.counters.tracker]
+  serial_no integer [not null]
+  asm_id varchar(36) [ref: > app_users.id]
+  asm_name varchar(160) [not null]
+  city varchar(120) [not null]
+  start_date date [not null]
+  end_date date [not null]
+  status varchar(20) [not null]
+  purpose varchar(500)
+  brand varchar(120)
+  store_name varchar(160)
+  display_type varchar(80)
+  photo bytea
+  revision integer [not null, default: 1]
+  updated_by varchar(36) [not null]
+  updated_at timestamptz [not null]
+  indexes {
+    (tracker, serial_no) [pk]
+    (tracker, end_date, start_date)
+    (asm_id, tracker, end_date)
+  }
+}
 
 Table finance.finance_imports {
   id uuid [pk]

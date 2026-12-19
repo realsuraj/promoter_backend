@@ -80,7 +80,7 @@ class TokenService {
     var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
     if (accountIds.isEmpty() || password == null)
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE') OR p.status='Active')",accountIds.get(0));
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
     return tokens(p);
@@ -173,6 +173,11 @@ class AuthFilter extends OncePerRequestFilter {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}
     String path = req.getRequestURI();
+    if (AccessRoles.ASM.equals(p.role()) && !path.startsWith("/api/v1/admin/trackers/")
+        && !"/api/v1/auth/change-password".equals(path)) {
+      res.sendError(403,"Tracker access only");
+      return;
+    }
     if (AccessRoles.FINANCE.equals(p.role()) && !path.startsWith("/api/v1/admin/finance/")
         && !"/api/v1/auth/change-password".equals(path)) {
       res.setStatus(403);

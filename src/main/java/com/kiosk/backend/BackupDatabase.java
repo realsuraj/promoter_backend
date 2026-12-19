@@ -42,6 +42,10 @@ final class BackupDatabase {
       tables.put("finance_entries", name("finance", "finance_entries"));
       tables.put("finance_daily", name("finance", "finance_daily"));
     }
+    if (MigrationVersion.fromVersion(version(connection, schema)).compareTo(MigrationVersion.fromVersion("38")) >= 0) {
+      tables.put("field_counters", name("field_ops", "counters"));
+      tables.put("field_activities", name("field_ops", "activities"));
+    }
     return tables;
   }
 

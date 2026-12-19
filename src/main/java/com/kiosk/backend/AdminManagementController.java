@@ -15,7 +15,7 @@ import java.util.*;
 @RequestMapping("/api/v1/admin/admins")
 class AdminManagementController {
   private static final Set<String> MANAGER_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER);
-  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE);
+  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE, AccessRoles.ASM);
   private final JdbcTemplate database;
   private final BCryptPasswordEncoder encoder;
   private final AuditEvents audit;
@@ -42,7 +42,7 @@ class AdminManagementController {
     requireSuperAdmin(request);
     return database.queryForList("""
         SELECT id,login,display_name AS name,role FROM authenticated_users
-        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE') ORDER BY LOWER(display_name),LOWER(login),id
+        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM') ORDER BY LOWER(display_name),LOWER(login),id
         """);
   }
 
@@ -57,7 +57,7 @@ class AdminManagementController {
       throw invalid("Use an initial password of at least 12 characters and at most 72 bytes.");
     String role = Objects.toString(body.role(), "");
     if (!ASSIGNABLE_ROLES.contains(role))
-      throw invalid("Select Promoter Manager, Inventory Manager, or Finance.");
+      throw invalid("Select Promoter Manager, Inventory Manager, Finance, or ASM.");
     String id=UUID.randomUUID().toString();
     try {
       database.update("""
@@ -80,7 +80,7 @@ class AdminManagementController {
         SELECT u.login, u.display_name AS name, u.role AS stored_role,
                CASE WHEN s.user_id IS NULL THEN u.role ELSE 'SUPER_ADMIN' END AS role
         FROM app_users u LEFT JOIN super_admins s ON s.user_id = u.id
-        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE')
+        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE','ASM')
         FOR UPDATE OF u
         """, id);
     if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Admin account not found.");
