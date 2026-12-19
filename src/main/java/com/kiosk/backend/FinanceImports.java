@@ -46,7 +46,7 @@ final class FinanceImports {
   List<Map<String, Object>> history() {
     return db.queryForList("""
         SELECT id, filename, created_at, status, row_count, error
-        FROM finance_imports ORDER BY created_at DESC, id DESC LIMIT 100
+        FROM finance.finance_imports ORDER BY created_at DESC, id DESC LIMIT 100
         """);
   }
 
@@ -76,7 +76,7 @@ final class FinanceImports {
       if (received == 0 || (length >= 0 && received != length))
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The uploaded file is empty or incomplete.");
       int inserted = db.update("""
-          INSERT INTO finance_imports(id, filename, file_sha256, uploaded_by)
+          INSERT INTO finance.finance_imports(id, filename, file_sha256, uploaded_by)
           VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING
           """, id, filename, HexFormat.of().formatHex(digest.digest()), actor.id());
       if (inserted == 0)
@@ -114,7 +114,7 @@ final class FinanceImports {
     // A transaction lock keeps the file queued across an interrupted worker and serializes summary updates.
     if (!Boolean.TRUE.equals(db.queryForObject("SELECT pg_try_advisory_xact_lock(7811300127)", Boolean.class))) return null;
     var pending = db.queryForList("""
-        SELECT id, filename FROM finance_imports WHERE status = 'QUEUED'
+        SELECT id, filename FROM finance.finance_imports WHERE status = 'QUEUED'
         ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
         """);
     if (pending.isEmpty()) return null;
@@ -124,7 +124,7 @@ final class FinanceImports {
       var savepoint = connection.setSavepoint();
       try {
         long count = load(connection, spool(id), job.get("filename").toString().toLowerCase(Locale.ROOT).endsWith(".xlsx"));
-        db.update("UPDATE finance_imports SET status = 'COMPLETED', row_count = ? WHERE id = ?", count, id);
+        db.update("UPDATE finance.finance_imports SET status = 'COMPLETED', row_count = ? WHERE id = ?", count, id);
       } catch (FinanceFile.Invalid | java.nio.charset.CharacterCodingException error) {
         connection.rollback(savepoint);
         fail(id, error instanceof FinanceFile.Invalid ? error.getMessage() : "CSV must be encoded as UTF-8.");
@@ -143,7 +143,7 @@ final class FinanceImports {
   }
 
   private long load(Connection connection, Path file, boolean workbook) throws IOException, SQLException {
-    db.execute("CREATE TEMP TABLE finance_stage (LIKE finance_entries) ON COMMIT DROP");
+    db.execute("CREATE TEMP TABLE finance_stage (LIKE finance.finance_entries) ON COMMIT DROP");
     var pg = connection.unwrap(PGConnection.class);
     var copy = new PGCopyOutputStream(pg, "COPY finance_stage (" + FinanceFile.COLUMN_LIST + ") FROM STDIN WITH (FORMAT csv)", 128 * 1024);
     var output = new BufferedWriter(new OutputStreamWriter(copy, StandardCharsets.UTF_8), 64 * 1024);
@@ -160,23 +160,23 @@ final class FinanceImports {
     }
     if (rows[0] == 0) throw new FinanceFile.Invalid("The file contains no finance rows.");
     db.execute("""
-        INSERT INTO finance_daily (transaction_date, brand, city, region, state, row_count, quantity, alt_quantity, value)
+        INSERT INTO finance.finance_daily AS daily (transaction_date, brand, city, region, state, row_count, quantity, alt_quantity, value)
         SELECT transaction_date, brand, city, region, state, count(*),
                COALESCE(sum(quantity),0), COALESCE(sum(alt_quantity),0), COALESCE(sum(value),0)
         FROM finance_stage GROUP BY transaction_date, brand, city, region, state
         ON CONFLICT (transaction_date, brand, city, region, state) DO UPDATE SET
-          row_count = finance_daily.row_count + EXCLUDED.row_count,
-          quantity = finance_daily.quantity + EXCLUDED.quantity,
-          alt_quantity = finance_daily.alt_quantity + EXCLUDED.alt_quantity,
-          value = finance_daily.value + EXCLUDED.value
+          row_count = daily.row_count + EXCLUDED.row_count,
+          quantity = daily.quantity + EXCLUDED.quantity,
+          alt_quantity = daily.alt_quantity + EXCLUDED.alt_quantity,
+          value = daily.value + EXCLUDED.value
         """);
-    db.execute("INSERT INTO finance_entries (" + FinanceFile.COLUMN_LIST + ") SELECT "
+    db.execute("INSERT INTO finance.finance_entries (" + FinanceFile.COLUMN_LIST + ") SELECT "
         + FinanceFile.COLUMN_LIST + " FROM finance_stage ORDER BY transaction_date");
     return rows[0];
   }
 
   private void fail(UUID id, String message) {
-    db.update("UPDATE finance_imports SET status = 'FAILED', error = ? WHERE id = ?", message, id);
+    db.update("UPDATE finance.finance_imports SET status = 'FAILED', error = ? WHERE id = ?", message, id);
   }
 
   private Path spool(UUID id) { return directory.resolve(id + ".upload"); }

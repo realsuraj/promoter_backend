@@ -39,6 +39,14 @@ class InventoryReconciliationTest {
     };
     // Simulate snapshots from the production PostgreSQL stock-history trigger.
     db.execute("CREATE TABLE kiosk_stock_history (id BIGINT GENERATED ALWAYS AS IDENTITY,product_id VARCHAR(36),location_id VARCHAR(80),observed_at TIMESTAMP WITH TIME ZONE,balance INTEGER)");
+    db.execute("""
+        CREATE VIEW kiosk_daily_stock AS
+        SELECT location_id,product_id,business_date,balance AS closing_stock FROM (
+          SELECT *, CAST(observed_at AT TIME ZONE 'Asia/Kolkata' AS DATE) AS business_date,
+            ROW_NUMBER() OVER(PARTITION BY product_id,location_id,CAST(observed_at AT TIME ZONE 'Asia/Kolkata' AS DATE)
+              ORDER BY observed_at DESC,id DESC) AS rn FROM kiosk_stock_history
+        ) d WHERE rn=1
+        """);
     db.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk A')");
     db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP','Staff','kiosk')");
     db.update("INSERT INTO products(id,sku,name,price,units_per_box) VALUES('pack','PACK','Wafer pack',10,10)");
@@ -120,6 +128,22 @@ class InventoryReconciliationTest {
         .andExpect(status().isBadRequest());
     mvc.perform(get(REPORT).param("from",from.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
         .andExpect(status().isBadRequest());
+  }
+
+  @Test void quietDaysCarryForwardAndOnlyStockIncreasesAreInward() throws Exception {
+    var day = today.minusDays(1);
+    var start = day.atStartOfDay(zone).toOffsetDateTime();
+    db.update("UPDATE kiosk_inventory_tracking SET started_at=?",start.minusDays(5));
+    db.update("INSERT INTO kiosk_stock_history(product_id,location_id,observed_at,balance) VALUES('pack','kiosk',?,12),('pack','kiosk',?,15)",
+        start.minusDays(3),start.plusHours(2));
+    db.update("""
+        INSERT INTO kiosk_inventory_movements(product_id,location_id,occurred_at,kind,delta) VALUES
+        ('pack','kiosk',?,'ADJUSTMENT',5),('pack','kiosk',?,'ADJUSTMENT',-2)
+        """,start,start.plusHours(2));
+    mvc.perform(get(REPORT).param("date",day.toString()).param("locationId","kiosk").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].opening").value(12))
+        .andExpect(jsonPath("$.rows[0].inward").value(5)).andExpect(jsonPath("$.rows[0].adjustments").value(-2))
+        .andExpect(jsonPath("$.rows[0].systemClosing").value(15)).andExpect(jsonPath("$.rows[0].unexplainedDifference").value(0));
   }
 
   @Test void pastDayUsesOpeningAndClosingHistoryInsteadOfCurrentBalance() throws Exception {

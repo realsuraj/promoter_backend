@@ -7,7 +7,6 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -71,25 +70,24 @@ class FinanceImportTest {
   @Test
   @EnabledIfSystemProperty(named = "kiosk.finance.postgres.test", matches = "true")
   void financeAccountImportsAtomicallyAndExportsOnlyFilteredRows() throws Exception {
-    var local = new Properties();
-    try (var input = Files.newBufferedReader(Path.of("../.env.local"))) {
-      local.load(input);
+    String schema = "kiosk_management";
+    try (var postgres = new PostgresTestDatabase(schema)) {
+      verifyFinanceImport(postgres.dataSource(), schema);
     }
-    var endpoint = java.net.URI.create(local.getProperty("DATABASE_URL").substring(5));
-    assertTrue(List.of("localhost", "127.0.0.1").contains(endpoint.getHost()));
-    assertTrue(endpoint.getPath().matches("/[A-Za-z0-9_]+"));
-    String url = "jdbc:postgresql://" + endpoint.getAuthority() + endpoint.getPath();
-    String user = local.getProperty("DATABASE_USER");
-    String password = local.getProperty("DATABASE_PASSWORD");
-    String schema = "finance_test_" + UUID.randomUUID().toString().replace("-", "");
-    var base = new JdbcTemplate(new DriverManagerDataSource(url, user, password));
-    var source = new DriverManagerDataSource(url + "?currentSchema=" + schema, user, password);
+  }
+
+  private void verifyFinanceImport(javax.sql.DataSource source, String schema) throws Exception {
     var db = new JdbcTemplate(source);
     var encoder = new BCryptPasswordEncoder();
     var tokens = new TokenService("finance-tests-stable-signing-key-32-characters", db, encoder);
     var worker = new FinanceImports(db, new TransactionTemplate(new DataSourceTransactionManager(source)), work.toString());
     try {
-      Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).load().migrate();
+      var migrations = Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema);
+      migrations.target("35").load().migrate();
+      db.update("INSERT INTO finance_entries (transaction_date, brand, city, region, state) VALUES ('2025-01-01', 'Existing', '', '', '')");
+      migrations.target("latest").load().migrate();
+      assertEquals(1L, db.queryForObject("SELECT count(*) FROM finance.finance_entries WHERE brand = 'Existing'", Long.class));
+      db.update("DELETE FROM finance.finance_entries WHERE brand = 'Existing'");
       var audit = mock(AuditEvents.class);
       var mvc = MockMvcBuilders.standaloneSetup(new FinanceController(db, worker, tokens),
           new AdminManagementController(db, encoder, audit, tokens), new AdminSessionController(tokens, audit))
@@ -131,8 +129,8 @@ class FinanceImportTest {
           .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second.replace("-2,Return", "abc,Return")))
           .andExpect(status().isAccepted());
       awaitImports(worker, db);
-      assertEquals(2L, db.queryForObject("SELECT count(*) FROM finance_entries", Long.class));
-      assertEquals("FAILED", db.queryForObject("SELECT status FROM finance_imports WHERE filename = 'invalid.csv'", String.class));
+      assertEquals(2L, db.queryForObject("SELECT count(*) FROM finance.finance_entries", Long.class));
+      assertEquals("FAILED", db.queryForObject("SELECT status FROM finance.finance_imports WHERE filename = 'invalid.csv'", String.class));
 
       var download = mvc.perform(get(FinanceController.DOWNLOAD_PATH).cookie(cookie).param("city", "Mumbai"))
           .andExpect(status().isOk()).andExpect(content().contentType("application/gzip")).andReturn().getResponse();
@@ -170,7 +168,6 @@ class FinanceImportTest {
       }
     } finally {
       worker.shutdown();
-      base.execute("DROP SCHEMA IF EXISTS " + BackupDatabase.quote(schema) + " CASCADE");
     }
   }
 
@@ -182,7 +179,7 @@ class FinanceImportTest {
     long deadline = System.nanoTime() + timeout.toNanos();
     while (System.nanoTime() < deadline) {
       worker.poll();
-      if (db.queryForObject("SELECT count(*) FROM finance_imports WHERE status = 'QUEUED'", Long.class) == 0) return;
+      if (db.queryForObject("SELECT count(*) FROM finance.finance_imports WHERE status = 'QUEUED'", Long.class) == 0) return;
       Thread.sleep(100);
     }
     fail("Finance import did not leave the queue.");

@@ -1,10 +1,10 @@
 package com.kiosk.backend;
 
+import org.flywaydb.core.api.MigrationVersion;
+
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -22,8 +22,8 @@ final class BackupDatabase {
     return quote(schema) + "." + quote(identifier);
   }
 
-  static List<String> tables(Connection connection, String schema) throws SQLException {
-    var tables = new ArrayList<String>();
+  static Map<String, String> tables(Connection connection, String schema) throws SQLException {
+    var tables = new LinkedHashMap<String, String>();
     try (var query = connection.prepareStatement("""
         SELECT tablename FROM pg_tables
         WHERE schemaname = ? AND tablename NOT IN ('flyway_schema_history', 'uploaded_backup')
@@ -31,8 +31,16 @@ final class BackupDatabase {
         """)) {
       query.setString(1, schema);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) tables.add(rows.getString(1));
+        while (rows.next()) {
+          String table = rows.getString(1);
+          tables.put(table, name(schema, table));
+        }
       }
+    }
+    if (MigrationVersion.fromVersion(version(connection, schema)).compareTo(MigrationVersion.fromVersion("36")) >= 0) {
+      tables.put("finance_imports", name("finance", "finance_imports"));
+      tables.put("finance_entries", name("finance", "finance_entries"));
+      tables.put("finance_daily", name("finance", "finance_daily"));
     }
     return tables;
   }

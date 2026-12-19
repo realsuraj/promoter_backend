@@ -112,9 +112,9 @@ class UploadedBackupRestore {
         lock.next();
         if (!lock.getBoolean(1)) throw new ResponseStatusException(HttpStatus.CONFLICT,"A database restore is already running.");
       }
-      var tables = new ArrayList<>(BackupDatabase.tables(connection,schema));
-      tables.add("uploaded_backup");
-      statement.execute("LOCK TABLE " + String.join(", ",tables.stream().map(table -> BackupDatabase.name(schema,table)).toList()) + " IN ACCESS EXCLUSIVE MODE");
+      var tables = new ArrayList<>(BackupDatabase.tables(connection,schema).values());
+      tables.add(BackupDatabase.name(schema,"uploaded_backup"));
+      statement.execute("LOCK TABLE " + String.join(", ",tables) + " IN ACCESS EXCLUSIVE MODE");
     }
   }
 
