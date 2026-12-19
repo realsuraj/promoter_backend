@@ -1,6 +1,6 @@
 Project kiosk_management {
   database_type: 'PostgreSQL'
-  Note: 'Kiosk Management schema through migration V35. Orange connectors show application relationships. Standard connectors show PostgreSQL foreign keys.'
+  Note: 'Kiosk Management schema through migration V42; unqualified account tables are in the configured identity schema. Orange connectors show application relationships. Standard connectors show PostgreSQL foreign keys.'
 }
 
 // Diagram source for dbdiagram.io. Orange logical references and view boxes are for visualization.
@@ -23,7 +23,7 @@ Table app_users {
   }
 
   checks {
-    `((((role)::text = ANY ((ARRAY['ADMIN'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[])) AND (promoter_id IS NULL)) OR (((role)::text = 'PROMOTER'::text) AND (promoter_id IS NOT NULL)))` [name: 'app_users_check']
+    `((((role)::text = ANY ((ARRAY['ADMIN'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying, 'ASM'::character varying, 'STORE_MANAGER'::character varying])::text[])) AND (promoter_id IS NULL)) OR (((role)::text = 'PROMOTER'::text) AND (promoter_id IS NOT NULL)))` [name: 'app_users_check']
     `(TRIM(BOTH FROM login) <> ''::text)` [name: 'app_users_login_check']
   }
 }
@@ -91,7 +91,7 @@ Table audit_events {
   }
 
   checks {
-    `((actor_role)::text = ANY ((ARRAY['ADMIN'::character varying, 'SUPER_ADMIN'::character varying, 'PROMOTER'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying])::text[]))` [name: 'audit_events_actor_role_check']
+    `((actor_role)::text = ANY ((ARRAY['ADMIN'::character varying, 'SUPER_ADMIN'::character varying, 'PROMOTER'::character varying, 'PROMOTER_MANAGER'::character varying, 'INVENTORY_MANAGER'::character varying, 'FINANCE'::character varying, 'ASM'::character varying, 'STORE_MANAGER'::character varying])::text[]))` [name: 'audit_events_actor_role_check']
     `((outcome)::text = ANY ((ARRAY['SUCCEEDED'::character varying, 'FAILED'::character varying])::text[]))` [name: 'audit_events_outcome_check']
   }
 
@@ -101,7 +101,7 @@ Table audit_events {
 
 // Kiosks, promoters and attendance
 
-Table back_offices {
+Table operations.back_offices {
   id varchar(36) [pk]
   name varchar(160) [not null]
 
@@ -114,7 +114,7 @@ Table back_offices {
   }
 }
 
-Table locations {
+Table operations.locations {
   id varchar(80) [pk]
   name varchar(160) [not null]
   back_office_id varchar(36)
@@ -129,7 +129,7 @@ Table locations {
   }
 }
 
-Table promoters {
+Table operations.promoters {
   id varchar(36) [pk]
   employee_code varchar(80) [not null]
   name varchar(160) [not null]
@@ -164,7 +164,7 @@ Table promoters {
   }
 }
 
-Table promoter_details {
+Table operations.promoter_details {
   id varchar(36)
   employee_code varchar(80)
   name varchar(160)
@@ -185,7 +185,7 @@ Table promoter_details {
   Note: 'PostgreSQL view built from promoters and locations.'
 }
 
-Table promoter_coordinate_requests {
+Table operations.promoter_coordinate_requests {
   id varchar(36) [pk]
   promoter_id varchar(36) [not null]
   location_id varchar(80) [not null]
@@ -210,7 +210,11 @@ Table promoter_coordinate_requests {
   }
 }
 
-Table promoter_photos {
+Table operations.promoter_photos {
+  punch_id varchar(36) [note: 'Device presence ID scoped to promoter']
+  resolved_at timestamptz
+  resolved_by varchar(80)
+  resolution varchar(500)
   id varchar(36) [pk]
   promoter_id varchar(36) [not null]
   upload_id varchar(36) [not null]
@@ -241,14 +245,14 @@ Table promoter_photos {
     `(accuracy_meters > (0)::double precision)` [name: 'promoter_photos_accuracy_meters_check']
     `(((kind)::text <> 'WORK'::text) OR ((location_id IS NOT NULL) AND (latitude IS NOT NULL) AND (longitude IS NOT NULL) AND (accuracy_meters IS NOT NULL) AND (location_at IS NOT NULL)))` [name: 'promoter_photos_check']
     `((((source)::text = 'CAMERA'::text) AND (captured_at IS NOT NULL)) OR (((source)::text = 'GALLERY'::text) AND (captured_at IS NULL)))` [name: 'promoter_photos_check1']
-    `((kind)::text = ANY ((ARRAY['PROFILE'::character varying, 'WORK'::character varying, 'PUNCH_IN'::character varying])::text[]))` [name: 'promoter_photos_kind_check']
+    `((kind)::text = ANY ((ARRAY['PROFILE'::character varying, 'WORK'::character varying, 'PUNCH_IN'::character varying, 'ISSUE'::character varying])::text[]))` [name: 'promoter_photos_kind_check']
     `((latitude >= ('-90'::integer)::double precision) AND (latitude <= (90)::double precision))` [name: 'promoter_photos_latitude_check']
     `((longitude >= ('-180'::integer)::double precision) AND (longitude <= (180)::double precision))` [name: 'promoter_photos_longitude_check']
     `((source)::text = ANY ((ARRAY['CAMERA'::character varying, 'GALLERY'::character varying])::text[]))` [name: 'promoter_photos_source_check']
   }
 }
 
-Table attendance_days {
+Table operations.attendance_days {
   id varchar(64) [pk]
   promoter_id varchar(36) [not null]
   work_date date [not null]
@@ -274,7 +278,7 @@ Table attendance_days {
   }
 }
 
-Table attendance_interval_changes {
+Table operations.attendance_interval_changes {
   id bigint [pk, increment]
   promoter_id varchar(36) [not null]
   work_date date [not null]
@@ -293,7 +297,7 @@ Table attendance_interval_changes {
   }
 }
 
-Table location_events {
+Table operations.location_events {
   event_id varchar(36) [pk]
   promoter_id varchar(36) [not null]
   captured_at timestamp(3) [not null]
@@ -332,7 +336,7 @@ Table location_events {
   }
 }
 
-Table issued_access {
+Table operations.issued_access {
   id varchar(36) [pk]
   promoter_id varchar(36) [not null]
   issued_at timestamp(3) [not null]
@@ -344,7 +348,7 @@ Table issued_access {
   }
 }
 
-Table presence_reports {
+Table operations.presence_reports {
   id varchar(36) [pk]
   source_presence_id varchar(120) [not null]
   access_id varchar(36)
@@ -370,7 +374,7 @@ Table presence_reports {
 
 // Product catalog and inventory
 
-Table product_categories {
+Table operations.product_categories {
   id varchar(36) [pk]
   name varchar(120) [not null]
 
@@ -383,7 +387,7 @@ Table product_categories {
   }
 }
 
-Table products {
+Table operations.products {
   id varchar(36) [pk]
   sku varchar(80) [not null]
   name varchar(160) [not null]
@@ -420,7 +424,7 @@ Table products {
   }
 }
 
-Table product_parents {
+Table operations.product_parents {
   child_id varchar(36) [not null]
   parent_id varchar(36) [not null]
 
@@ -434,7 +438,7 @@ Table product_parents {
   }
 }
 
-Table product_available_locations {
+Table operations.product_available_locations {
   product_id varchar(36) [not null]
   location_id varchar(80) [not null]
 
@@ -444,7 +448,7 @@ Table product_available_locations {
   }
 }
 
-Table product_location_stock {
+Table operations.product_location_stock {
   product_id varchar(36) [not null]
   location_id varchar(80) [not null]
   stock integer [not null]
@@ -461,7 +465,7 @@ Table product_location_stock {
   Note: 'Current balance per kiosk and product. A stock change writes a balance snapshot to kiosk_stock_history through a PostgreSQL trigger.'
 }
 
-Table back_office_stock {
+Table operations.back_office_stock {
   back_office_id varchar(36) [not null]
   product_id varchar(36) [not null]
   boxes integer [not null]
@@ -475,7 +479,7 @@ Table back_office_stock {
   }
 }
 
-Table back_office_location_stock {
+Table operations.back_office_location_stock {
   location_id varchar(80) [not null]
   product_id varchar(36) [not null]
   boxes integer [not null]
@@ -490,7 +494,7 @@ Table back_office_location_stock {
   }
 }
 
-Table back_office_transfers {
+Table operations.back_office_transfers {
   request_id varchar(32) [pk]
   back_office_id varchar(36)
   location_id varchar(80) [not null]
@@ -505,7 +509,7 @@ Table back_office_transfers {
   }
 }
 
-Table kiosk_stock_history {
+Table operations.kiosk_stock_history {
   id bigint [pk, increment]
   product_id varchar(36) [not null]
   location_id varchar(80) [not null]
@@ -525,7 +529,7 @@ Table kiosk_stock_history {
   Note: 'One balance snapshot per stock change batch, kiosk and product. Opening stock is the latest balance before the selected day begins in Asia/Kolkata.'
 }
 
-Table kiosk_daily_stock {
+Table operations.kiosk_daily_stock {
   location_id varchar(80) [not null]
   product_id varchar(36) [not null]
   business_date date [not null]
@@ -538,7 +542,7 @@ Table kiosk_daily_stock {
   Note: 'Last observed balance per IST day. Days without changes carry the previous close forward.'
 }
 
-Table kiosk_inventory_tracking {
+Table operations.kiosk_inventory_tracking {
   id integer [pk]
   started_at timestamptz [not null]
 
@@ -549,7 +553,7 @@ Table kiosk_inventory_tracking {
   Note: 'Singleton tracking start. The report uses the OPENING movement as the baseline when the report starts before tracking began.'
 }
 
-Table kiosk_inventory_movements {
+Table operations.kiosk_inventory_movements {
   id bigint [pk, increment]
   product_id varchar(36) [not null]
   location_id varchar(80) [not null]
@@ -574,7 +578,7 @@ Table kiosk_inventory_movements {
   Note: 'OPENING stores the starting baseline. COUNT stores physical_count minus expected_count as delta. Sales, reversals, inward stock and other adjustments are also recorded here.'
 }
 
-Table inventory_update_policy {
+Table operations.inventory_update_policy {
   id integer [pk]
   monday_only boolean [not null]
 
@@ -586,7 +590,7 @@ Table inventory_update_policy {
 
 // Sales
 
-Table sales {
+Table operations.sales {
   id varchar(36) [pk]
   transaction_id varchar(80) [not null]
   promoter_id varchar(36) [not null]
@@ -613,7 +617,7 @@ Table sales {
   }
 }
 
-Table sale_items {
+Table operations.sale_items {
   id varchar(36) [pk]
   sale_id varchar(36) [not null]
   product_id varchar(36) [not null]
@@ -634,7 +638,7 @@ Table sale_items {
   }
 }
 
-Table imported_sales {
+Table operations.imported_sales {
   owner_id varchar(36) [not null]
   source_sale_id varchar(120) [not null]
   sale_id varchar(36) [not null]
@@ -648,7 +652,7 @@ Table imported_sales {
 
 // Notifications
 
-Table notification_settings {
+Table operations.notification_settings {
   id integer [pk]
   sales_email text [not null, default: `''::character varying`]
   daily_sales boolean [not null, default: false]
@@ -663,7 +667,7 @@ Table notification_settings {
   }
 }
 
-Table notification_sender {
+Table operations.notification_sender {
   id integer [pk]
   provider varchar(20) [not null, default: `'SERVER_SMTP'::character varying`]
   email varchar(254) [not null, default: `''::character varying`]
@@ -676,12 +680,12 @@ Table notification_sender {
   }
 }
 
-Table notification_sales_periods {
+Table operations.notification_sales_periods {
   frequency varchar(10) [pk]
   period_end date [not null]
 }
 
-Table notification_low_stock {
+Table operations.notification_low_stock {
   location_id varchar(80) [not null]
   product_id varchar(36) [not null]
   area varchar(12) [not null]
@@ -699,6 +703,52 @@ Table notification_low_stock {
 // Finance department
 // A Super Admin creates Finance accounts in Admins. Finance, Admin and Super Admin can access the Finance dashboard and export finance entries.
 // Dashboard data flow: finance_entries -> finance_daily -> Finance dashboard.
+
+Table field_ops.counters {
+  tracker varchar(12) [pk]
+  last_number integer [not null, default: 0]
+}
+
+Table field_ops.brands {
+  name varchar(120) [pk]
+}
+
+Table field_ops.stores {
+  name varchar(160) [not null]
+  city varchar(120) [not null]
+  indexes {
+    (name, city) [pk]
+  }
+}
+
+Ref: field_ops.activities.(store_name, city) > field_ops.stores.(name, city)
+
+Table field_ops.activities {
+  store_manager_id varchar(36)
+  tracker varchar(12) [not null, ref: > field_ops.counters.tracker]
+  serial_no integer [not null]
+  asm_id varchar(36) [ref: > app_users.id]
+  asm_name varchar(160) [not null]
+  city varchar(120) [not null]
+  start_date date [not null]
+  end_date date [not null]
+  status varchar(20) [not null]
+  purpose varchar(500)
+  brand varchar(120) [ref: > field_ops.brands.name]
+  store_name varchar(160)
+  display_type varchar(80)
+  photo bytea
+  revision integer [not null, default: 1]
+  updated_by varchar(36) [not null]
+  updated_at timestamptz [not null]
+  deleted_at timestamptz
+  deleted_by varchar(36)
+  indexes {
+    (tracker, serial_no) [pk]
+    (tracker, end_date, start_date)
+    (asm_id, tracker, end_date)
+  }
+}
 
 Table finance.finance_imports {
   id uuid [pk]
@@ -803,62 +853,62 @@ Table flyway_schema_history {
 
 // Foreign keys enforced by PostgreSQL
 
-Ref app_users_promoter_id_fkey: promoters.id - app_users.promoter_id [delete: cascade]
-Ref attendance_days_promoter_id_fkey: attendance_days.promoter_id > promoters.id
-Ref attendance_interval_changes_promoter_id_fkey: attendance_interval_changes.promoter_id > promoters.id [delete: cascade]
+Ref app_users_promoter_id_fkey: operations.promoters.id - app_users.promoter_id [delete: cascade]
+Ref attendance_days_promoter_id_fkey: operations.attendance_days.promoter_id > operations.promoters.id
+Ref attendance_interval_changes_promoter_id_fkey: operations.attendance_interval_changes.promoter_id > operations.promoters.id [delete: cascade]
 Ref auth_sessions_user_id_fkey: auth_sessions.user_id > app_users.id [delete: cascade]
-Ref back_office_location_stock_location_id_fkey: back_office_location_stock.location_id > locations.id
-Ref back_office_location_stock_product_id_fkey: back_office_location_stock.product_id > products.id [delete: cascade]
-Ref back_office_stock_back_office_id_fkey: back_office_stock.back_office_id > back_offices.id
-Ref back_office_stock_product_id_fkey: back_office_stock.product_id > products.id [delete: cascade]
-Ref imported_sales_owner_id_fkey: imported_sales.owner_id > promoters.id
-Ref imported_sales_sale_id_fkey: imported_sales.sale_id > sales.id
-Ref issued_access_promoter_id_fkey: issued_access.promoter_id > promoters.id
-Ref location_events_day_fk: location_events.(attendance_day_id, promoter_id) > attendance_days.(id, promoter_id)
-Ref location_events_promoter_id_fkey: location_events.promoter_id > promoters.id
-Ref locations_back_office_id_fkey: locations.back_office_id > back_offices.id
-Ref notification_low_stock_location_id_fkey: notification_low_stock.location_id > locations.id [delete: cascade]
-Ref notification_low_stock_product_id_fkey: notification_low_stock.product_id > products.id [delete: cascade]
-Ref presence_reports_day_fk: presence_reports.(attendance_day_id, promoter_id) > attendance_days.(id, promoter_id)
-Ref presence_reports_promoter_id_access_id_fkey: presence_reports.(promoter_id, access_id) > issued_access.(promoter_id, id)
-Ref product_available_locations_location_id_fkey: product_available_locations.location_id > locations.id [delete: cascade]
-Ref product_available_locations_product_id_fkey: product_available_locations.product_id > products.id [delete: cascade]
-Ref product_location_stock_location_id_fkey: product_location_stock.location_id > locations.id
-Ref product_location_stock_product_id_fkey: product_location_stock.product_id > products.id [delete: cascade]
-Ref product_parents_child_id_fkey: product_parents.child_id > products.id [delete: cascade]
-Ref product_parents_parent_id_fkey: product_parents.parent_id > products.id
-Ref products_category_id_fkey: products.category_id > product_categories.id
-Ref promoter_coordinate_requests_promoter_id_fkey: promoter_coordinate_requests.promoter_id > promoters.id [delete: cascade]
-Ref promoter_photos_promoter_id_fkey: promoter_photos.promoter_id > promoters.id
-Ref promoters_location_id_fkey: promoters.location_id > locations.id [delete: set null]
-Ref sale_items_product_id_fkey: sale_items.product_id > products.id
-Ref sale_items_sale_id_fkey: sale_items.sale_id > sales.id
-Ref sales_location_id_fkey: sales.location_id > locations.id
-Ref sales_promoter_id_fkey: sales.promoter_id > promoters.id
+Ref back_office_location_stock_location_id_fkey: operations.back_office_location_stock.location_id > operations.locations.id
+Ref back_office_location_stock_product_id_fkey: operations.back_office_location_stock.product_id > operations.products.id [delete: cascade]
+Ref back_office_stock_back_office_id_fkey: operations.back_office_stock.back_office_id > operations.back_offices.id
+Ref back_office_stock_product_id_fkey: operations.back_office_stock.product_id > operations.products.id [delete: cascade]
+Ref imported_sales_owner_id_fkey: operations.imported_sales.owner_id > operations.promoters.id
+Ref imported_sales_sale_id_fkey: operations.imported_sales.sale_id > operations.sales.id
+Ref issued_access_promoter_id_fkey: operations.issued_access.promoter_id > operations.promoters.id
+Ref location_events_day_fk: operations.location_events.(attendance_day_id, promoter_id) > operations.attendance_days.(id, promoter_id)
+Ref location_events_promoter_id_fkey: operations.location_events.promoter_id > operations.promoters.id
+Ref locations_back_office_id_fkey: operations.locations.back_office_id > operations.back_offices.id
+Ref notification_low_stock_location_id_fkey: operations.notification_low_stock.location_id > operations.locations.id [delete: cascade]
+Ref notification_low_stock_product_id_fkey: operations.notification_low_stock.product_id > operations.products.id [delete: cascade]
+Ref presence_reports_day_fk: operations.presence_reports.(attendance_day_id, promoter_id) > operations.attendance_days.(id, promoter_id)
+Ref presence_reports_promoter_id_access_id_fkey: operations.presence_reports.(promoter_id, access_id) > operations.issued_access.(promoter_id, id)
+Ref product_available_locations_location_id_fkey: operations.product_available_locations.location_id > operations.locations.id [delete: cascade]
+Ref product_available_locations_product_id_fkey: operations.product_available_locations.product_id > operations.products.id [delete: cascade]
+Ref product_location_stock_location_id_fkey: operations.product_location_stock.location_id > operations.locations.id
+Ref product_location_stock_product_id_fkey: operations.product_location_stock.product_id > operations.products.id [delete: cascade]
+Ref product_parents_child_id_fkey: operations.product_parents.child_id > operations.products.id [delete: cascade]
+Ref product_parents_parent_id_fkey: operations.product_parents.parent_id > operations.products.id
+Ref products_category_id_fkey: operations.products.category_id > operations.product_categories.id
+Ref promoter_coordinate_requests_promoter_id_fkey: operations.promoter_coordinate_requests.promoter_id > operations.promoters.id [delete: cascade]
+Ref promoter_photos_promoter_id_fkey: operations.promoter_photos.promoter_id > operations.promoters.id
+Ref promoters_location_id_fkey: operations.promoters.location_id > operations.locations.id [delete: set null]
+Ref sale_items_product_id_fkey: operations.sale_items.product_id > operations.products.id
+Ref sale_items_sale_id_fkey: operations.sale_items.sale_id > operations.sales.id
+Ref sales_location_id_fkey: operations.sales.location_id > operations.locations.id
+Ref sales_promoter_id_fkey: operations.sales.promoter_id > operations.promoters.id
 Ref super_admins_user_id_account_role_fkey: app_users.(id, role) - super_admins.(user_id, account_role) [delete: cascade]
 
 // Logical links shown for diagram navigation
 
-Ref: kiosk_stock_history.(product_id, location_id) > product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Balance snapshots share the kiosk and product key.']
-Ref: kiosk_inventory_movements.(product_id, location_id) > product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Movements are reconciled against the same kiosk and product balance.']
-Ref: kiosk_stock_history.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: kiosk_stock_history.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: kiosk_inventory_movements.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: kiosk_inventory_movements.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: kiosk_inventory_movements.actor_login > app_users.login [color: #D97706, note: 'Logical link. Physical count actor login as recorded at submission.']
+Ref: operations.kiosk_stock_history.(product_id, location_id) > operations.product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Balance snapshots share the kiosk and product key.']
+Ref: operations.kiosk_inventory_movements.(product_id, location_id) > operations.product_location_stock.(product_id, location_id) [color: #D97706, note: 'Logical link. Movements are reconciled against the same kiosk and product balance.']
+Ref: operations.kiosk_stock_history.product_id > operations.products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.kiosk_stock_history.location_id > operations.locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.kiosk_inventory_movements.product_id > operations.products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.kiosk_inventory_movements.location_id > operations.locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.kiosk_inventory_movements.actor_login > app_users.login [color: #D97706, note: 'Logical link. Physical count actor login as recorded at submission.']
 Ref: audit_events.actor_id > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: back_office_transfers.back_office_id > back_offices.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: back_office_transfers.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: back_office_transfers.product_id > products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: attendance_days.location_id > locations.id [color: #D97706, note: 'Logical link. Location at the time the attendance day was created.']
-Ref: location_events.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
-Ref: presence_reports.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
-Ref: promoter_coordinate_requests.location_id > locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: promoter_coordinate_requests.reviewed_by > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
-Ref: promoter_photos.location_id > locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
-Ref: sales.deleted_by > app_users.login [color: #D97706, note: 'Logical link. Login of the person who deleted the sale.']
+Ref: operations.back_office_transfers.back_office_id > operations.back_offices.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.back_office_transfers.location_id > operations.locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.back_office_transfers.product_id > operations.products.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.attendance_days.location_id > operations.locations.id [color: #D97706, note: 'Logical link. Location at the time the attendance day was created.']
+Ref: operations.location_events.location_id > operations.locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: operations.presence_reports.location_id > operations.locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: operations.promoter_coordinate_requests.location_id > operations.locations.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.promoter_coordinate_requests.reviewed_by > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
+Ref: operations.promoter_photos.location_id > operations.locations.id [color: #D97706, note: 'Logical link. Historical location snapshot.']
+Ref: operations.sales.deleted_by > app_users.login [color: #D97706, note: 'Logical link. Login of the person who deleted the sale.']
 Ref: uploaded_backup.uploaded_by > app_users.id [color: #D97706, note: 'Logical link. The application stores this identifier without a foreign key.']
 Ref: authenticated_users.id > app_users.id [color: #D97706, note: 'Logical link. View source.']
 Ref: authenticated_users.id > super_admins.user_id [color: #D97706, note: 'Logical link. Optional elevated role in the view.']
-Ref: promoter_details.id > promoters.id [color: #D97706, note: 'Logical link. View source.']
-Ref: promoter_details.location_id > locations.id [color: #D97706, note: 'Logical link. Location name displayed by the view.']
+Ref: operations.promoter_details.id > operations.promoters.id [color: #D97706, note: 'Logical link. View source.']
+Ref: operations.promoter_details.location_id > operations.locations.id [color: #D97706, note: 'Logical link. Location name displayed by the view.']

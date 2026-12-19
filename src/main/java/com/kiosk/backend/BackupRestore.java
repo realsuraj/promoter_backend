@@ -125,14 +125,16 @@ final class BackupRestore {
     // Copy all tables in one transaction and validate their foreign keys before committing.
     var foreignKeys = new ArrayList<String>();
     try (var query = connection.prepareStatement("""
-        SELECT c.relname, k.conname FROM pg_constraint k
+        SELECT n.nspname, c.relname, k.conname FROM pg_constraint k
         JOIN pg_class c ON c.oid = k.conrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE n.nspname = ? AND k.contype = 'f' AND NOT k.condeferrable
+        WHERE k.contype = 'f' AND NOT k.condeferrable
         """)) {
-      query.setString(1, schema);
       try (var keys = query.executeQuery()) {
-        while (keys.next()) foreignKeys.add("ALTER TABLE " + BackupDatabase.name(schema, keys.getString(1))
-            + " ALTER CONSTRAINT " + BackupDatabase.quote(keys.getString(2)));
+        while (keys.next()) {
+          String table = BackupDatabase.name(keys.getString(1), keys.getString(2));
+          if (tables.containsValue(table)) foreignKeys.add("ALTER TABLE " + table
+              + " ALTER CONSTRAINT " + BackupDatabase.quote(keys.getString(3)));
+        }
       }
     }
     var copy = connection.unwrap(PGConnection.class).getCopyAPI();
@@ -154,9 +156,9 @@ final class BackupRestore {
       if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
       if (historyTable != null) statement.execute("ALTER TABLE " + historyTable + " ENABLE TRIGGER kiosk_daily_stock_trigger");
       for (String key : foreignKeys) statement.execute(key + " NOT DEFERRABLE");
-      for (String sequence : BackupDatabase.sequences(connection, schema).keySet()) {
-        long next = Long.parseLong(manifest.getProperty("sequence." + sequence));
-        statement.execute("ALTER SEQUENCE " + BackupDatabase.name(schema, sequence) + " RESTART WITH " + next);
+      for (var sequence : BackupDatabase.sequences(connection, schema).entrySet()) {
+        long next = Long.parseLong(manifest.getProperty("sequence." + sequence.getKey()));
+        statement.execute("ALTER SEQUENCE " + sequence.getValue().qualifiedName() + " RESTART WITH " + next);
       }
     }
   }

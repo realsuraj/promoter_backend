@@ -22,6 +22,17 @@ class AttendanceDayTest {
     evidence=new LocationEvidenceService(db);
 
   }
+  @Test void rejectedSampleDoesNotBlockOrAcknowledgeOtherEvents() {
+    var event = new HashMap<String,Object>(Map.of("eventId","valid","deviceId","phone","sequence",1,
+        "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-11T09:05:00Z","source","GPS"));
+    var results = evidence.batch("p", List.of(Map.of("eventId","bad"),event));
+    assertFalse(results.get(0).containsKey("status"));
+    assertEquals("WITHIN_GEOFENCE",results.get(1).get("status"));
+    event.put("eventId","conflict");
+    assertEquals("DUPLICATE_SEQUENCE",evidence.batch("p",List.of(event)).get(0).get("error"));
+    assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM location_events",Integer.class));
+  }
+
   private void preparePresence() {
     new AttendanceDayRepository(db).ensure("p",day.atTime(9,0).toInstant(ZoneOffset.UTC),
       Map.of("timezone","UTC","shiftStart","09:00","shiftEnd","17:00","target_hours",8,"location_id","kiosk","location","Original kiosk"));

@@ -51,7 +51,7 @@ class PromoterPhotosTest {
 
   @Test void keepsOriginalMetadataAndReturnsSamePhotoOnRetry() throws Exception {
     var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(), "WORK", "GALLERY", null,
-        19.2, 72.8, 6.5, Instant.now().toString(), "Display photo");
+        19.2, 72.8, 6.5, Instant.now().toString(), "Display photo", null);
     var photo = transactions.execute(status -> photos.upload(promoter, image, upload));
     db.update("UPDATE promoters SET name='Renamed' WHERE id='owner'");
     db.update("UPDATE locations SET name='Renamed kiosk' WHERE id='kiosk'");
@@ -71,7 +71,7 @@ class PromoterPhotosTest {
 
   @Test void removesBothImageFilesOnRollbackAndRejectsFakeImages() throws Exception {
     var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(), "PROFILE", "CAMERA",
-        Instant.now().toString(), null, null, null, null, null);
+        Instant.now().toString(), null, null, null, null, null, null);
     var photo = transactions.execute(status -> {
       var saved = photos.upload(promoter, image, upload);
       status.setRollbackOnly();
@@ -87,11 +87,14 @@ class PromoterPhotosTest {
 
   @Test void matchesPunchPhotoOnlyToItsOwnersSyncedAttendance() {
     String punchId = UUID.randomUUID().toString();
-    var upload = new PromoterPhotosController.Submission(punchId, "PUNCH_IN", "GALLERY", null,
-        null, null, null, null, null);
+    var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(), "PUNCH_IN", "CAMERA", Instant.now().toString(),
+        19.2, 72.8, 5.0, Instant.now().toString(), null, punchId);
     var photo = transactions.execute(status -> photos.upload(promoter, image, upload));
     assertEquals(photo, transactions.execute(status -> photos.upload(promoter, image, upload)));
 
+    var second = transactions.execute(status -> photos.upload(promoter,image,new PromoterPhotosController.Submission(
+        UUID.randomUUID().toString(),"PUNCH_IN","CAMERA",Instant.now().toString(),19.2,72.8,6.0,Instant.now().toString(),null,punchId)));
+    assertNotEquals(photo.id(),second.id());
     var date = LocalDate.of(2026, 1, 5);
     var attendance = new AttendanceDayService(db);
     assertTrue(attendance.days(date, date, "owner").isEmpty());
@@ -100,7 +103,10 @@ class PromoterPhotosTest {
     assertTrue(new PromoterPunches(db).save("other", punch));
     assertNull(attendance.detail("other", date).get("punchInPhotoUrl"));
     assertTrue(new PromoterPunches(db).save("owner", punch));
-    assertEquals(photo.imageUrl(), attendance.days(date, date, "owner").get(0).get("punchInPhotoUrl"));
+    var day = attendance.detail("owner",date);
+    assertEquals(2, ((java.util.List<?>)day.get("punchInPhotoUrls")).size());
+    assertEquals(1, ((java.util.List<?>)day.get("presenceReports")).size());
+    assertNotNull(day.get("punchInPhotoUrl"));
     assertEquals(200, photos.image(admin, UUID.fromString(photo.id()), true).getStatusCode().value());
     transactions.executeWithoutResult(status -> attendance.deleteEvidence("owner", date));
     assertTrue(attendance.days(date, date, "owner").isEmpty());
@@ -110,9 +116,9 @@ class PromoterPhotosTest {
     db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES ('other','E2','Other owner','kiosk')");
     var other = request("PROMOTER", "other");
     var first = transactions.execute(status -> photos.upload(promoter, image, new PromoterPhotosController.Submission(
-        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null)));
+        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null, null)));
     var second = transactions.execute(status -> photos.upload(other, image, new PromoterPhotosController.Submission(
-        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null)));
+        UUID.randomUUID().toString(), "PROFILE", "GALLERY", null, null, null, null, null, null, null)));
     assertEquals(java.util.List.of(first), photos.ownGallery(promoter, null, null).items());
     assertTrue(photos.ownGallery(promoter, "WORK", null).items().isEmpty());
     assertEquals(404, assertThrows(ResponseStatusException.class,
@@ -121,6 +127,29 @@ class PromoterPhotosTest {
         .perform(get("/api/v1/promoter/photos").requestAttr("principal", promoter.getAttribute("principal")))
         .andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(1))
         .andExpect(jsonPath("$.items[0].id").value(first.id()));
+  }
+
+  @Test void requiresCameraAndFreshPunchCoordinates() {
+    for (var source : java.util.List.of("GALLERY","CAMERA")) {
+      var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(),"PUNCH_IN",source,
+          Instant.now().toString(),19.2,72.8,6.0,Instant.now().minusSeconds(source.equals("CAMERA")?400:0).toString(),
+          null,UUID.randomUUID().toString());
+      assertEquals(400,assertThrows(ResponseStatusException.class,()->photos.upload(promoter,image,upload)).getStatusCode().value());
+    }
+  }
+
+  @Test void issueRequiresManagerAndCanOnlyBeResolvedOnce() {
+    var upload = new PromoterPhotosController.Submission(UUID.randomUUID().toString(),"ISSUE","CAMERA",
+        Instant.now().toString(),null,null,null,null,"Broken shelf",null);
+    var id = UUID.fromString(transactions.execute(status -> photos.upload(promoter,image,upload)).id());
+    var resolution = new PromoterPhotosController.Resolution("Called and arranged repairs");
+    assertThrows(ResponseStatusException.class,()->photos.resolve(promoter,id,resolution));
+    assertThrows(ResponseStatusException.class,()->photos.issues(promoter,false,null));
+    assertEquals("Broken shelf",photos.issues(admin,false,null).get(0).photo().note());
+    photos.resolve(admin,id,resolution);
+    assertTrue(photos.issues(admin,false,null).isEmpty());
+    assertEquals(resolution.note(),photos.issues(admin,true,null).get(0).resolution());
+    assertThrows(ResponseStatusException.class,()->photos.resolve(admin,id,resolution));
   }
 
   private static MockHttpServletRequest request(String role, String promoter) {

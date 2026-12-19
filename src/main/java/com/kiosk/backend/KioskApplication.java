@@ -77,12 +77,17 @@ class TokenService {
   TokenService(String secret,JdbcTemplate db,BCryptPasswordEncoder encoder){this.secret=secret;this.db=db;this.encoder=encoder;}
   @Transactional
   Map<String,Object> login(String login,String password) {
+    return login(login,password,null);
+  }
+  @Transactional
+  Map<String,Object> login(String login,String password,String role) {
     var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
     if (accountIds.isEmpty() || password == null)
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE') OR p.status='Active')",accountIds.get(0));
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','STORE_MANAGER') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
+    if (role != null && !role.equals(p.role())) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     return tokens(p);
   }
   Map<String,Object> tokens(Principal p) {
@@ -173,6 +178,11 @@ class AuthFilter extends OncePerRequestFilter {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}
     String path = req.getRequestURI();
+    if ((AccessRoles.ASM.equals(p.role()) || AccessRoles.STORE_MANAGER.equals(p.role())) && !path.startsWith("/api/v1/admin/trackers/")
+        && !"/api/v1/auth/change-password".equals(path)) {
+      res.sendError(403,"Tracker access only");
+      return;
+    }
     if (AccessRoles.FINANCE.equals(p.role()) && !path.startsWith("/api/v1/admin/finance/")
         && !"/api/v1/auth/change-password".equals(path)) {
       res.setStatus(403);
@@ -204,7 +214,7 @@ class ApiController {
   private List<Map<String,Object>> all(String sql,Object... args){return db.queryForList(sql,args);}
   private String id(){return UUID.randomUUID().toString();}
 
-  @PostMapping("/auth/login") Map<String,Object> login(@RequestBody Map<String,String> body){return tokens.login(body.getOrDefault("login",body.get("username")),body.get("password"));}
+  @PostMapping("/auth/login") Map<String,Object> login(@RequestBody Map<String,String> body){return tokens.login(body.getOrDefault("login",body.get("username")),body.get("password"),body.get("role"));}
   @PostMapping("/auth/refresh") Map<String,Object> refresh(@RequestBody Map<String,String> b){return tokens.refresh(b.get("refreshToken"));}
   @PostMapping("/auth/logout") Map<String,Object> logout(@RequestBody(required=false) Map<String,String> b){if(b!=null)tokens.logout(b.get("refreshToken"));return Map.of("ok",true);}
   @Transactional @PostMapping("/auth/change-password") Map<String,Object> change(HttpServletRequest r,@RequestBody Map<String,String>b){
@@ -310,7 +320,7 @@ class ApiController {
   @GetMapping("/promoter/attendance/history") List<Map<String,Object>> attendanceHistory(HttpServletRequest r){Principal p=require(r,"PROMOTER");return locationEvidence.history(p.promoterId());}
   @GetMapping("/promoter/targets") List<Map<String,Object>> targets(HttpServletRequest r){require(r,"PROMOTER");LocalDate now=LocalDate.now();return List.of(Map.of("targetType","SALES_REVENUE","scopeType","PROMOTER","periodType","MONTHLY","periodStart",now.withDayOfMonth(1).toString(),"periodEnd",now.withDayOfMonth(now.lengthOfMonth()).toString(),"targetValue",50000,"actualValue",0,"achievementPercent",0));}
   @Transactional
-  @PostMapping("/promoter/location-events/batch") List<Map<String,Object>> events(HttpServletRequest r,@RequestBody Map<String,List<Map<String,Object>>> body){Principal p=require(r,"PROMOTER");List<Map<String,Object>> events=body.getOrDefault("events",List.of());if(events.size()>100)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A location batch may contain at most 100 samples.");return events.stream().map(event->locationEvidence.record(p.promoterId(),event)).toList();}
+  @PostMapping("/promoter/location-events/batch") List<Map<String,Object>> events(HttpServletRequest r,@RequestBody Map<String,List<Map<String,Object>>> body){Principal p=require(r,"PROMOTER");List<Map<String,Object>> events=body.getOrDefault("events",List.of());if(events.size()>100)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A location batch may contain at most 100 samples.");return locationEvidence.batch(p.promoterId(),events);}
 
   @PostMapping("/promoter/location-events/punch-times") Map<String,Integer> savePunchTimes(
       HttpServletRequest request,@RequestBody Map<String,List<Map<String,Object>>> body) {

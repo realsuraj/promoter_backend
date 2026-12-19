@@ -18,7 +18,7 @@ services:
     extra_hosts:
       - 'host.docker.internal:host-gateway'
     environment:
-      DATABASE_URL: jdbc:postgresql://${UDI_DB_HOST:-host.docker.internal}:${UDI_DB_PORT:-5432}/${UDI_DB_NAME:?Select the existing database}?currentSchema=udi_management
+      DATABASE_URL: jdbc:postgresql://${UDI_DB_HOST:-host.docker.internal}:${UDI_DB_PORT:-5432}/${UDI_DB_NAME:?Select the existing database}?currentSchema=udi_management,operations
       DATABASE_USER: ${UDI_DB_USER:?Set the UDI database role}
       DATABASE_PASSWORD: ${UDI_DB_PASSWORD:?Set the UDI database role password}
       SPRING_FLYWAY_DEFAULTSCHEMA: udi_management

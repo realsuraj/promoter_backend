@@ -88,7 +88,7 @@ final class PromoterPhotoFiles {
     }
   }
 
-  private static BufferedImage resized(BufferedImage photo, int maxSide) {
+  static BufferedImage resized(BufferedImage photo, int maxSide) {
     double scale = Math.min(1d, (double) maxSide / Math.max(photo.getWidth(), photo.getHeight()));
     int width = Math.max(1, (int) Math.round(photo.getWidth() * scale));
     int height = Math.max(1, (int) Math.round(photo.getHeight() * scale));

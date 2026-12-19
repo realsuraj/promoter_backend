@@ -37,22 +37,48 @@ final class BackupDatabase {
         }
       }
     }
-    if (MigrationVersion.fromVersion(version(connection, schema)).compareTo(MigrationVersion.fromVersion("36")) >= 0) {
+    var installed = MigrationVersion.fromVersion(version(connection, schema));
+    if (installed.compareTo(MigrationVersion.fromVersion("36")) >= 0) {
       tables.put("finance_imports", name("finance", "finance_imports"));
       tables.put("finance_entries", name("finance", "finance_entries"));
       tables.put("finance_daily", name("finance", "finance_daily"));
     }
+    if (installed.compareTo(MigrationVersion.fromVersion("38")) >= 0) {
+      tables.put("field_counters", name("field_ops", "counters"));
+      if (installed.compareTo(MigrationVersion.fromVersion("39")) >= 0) {
+        tables.put("field_brands", name("field_ops", "brands"));
+        tables.put("field_stores", name("field_ops", "stores"));
+      }
+      tables.put("field_activities", name("field_ops", "activities"));
+    }
+    if (installed.compareTo(MigrationVersion.fromVersion("42")) >= 0) {
+      try (var query = connection.prepareStatement("""
+          SELECT tablename FROM pg_tables WHERE schemaname = 'operations' ORDER BY tablename
+          """); var rows = query.executeQuery()) {
+        while (rows.next()) {
+          String table = rows.getString(1);
+          tables.put(table, name("operations", table));
+        }
+      }
+    }
     return tables;
   }
 
-  static Map<String, Long> sequences(Connection connection, String schema) throws SQLException {
-    var sequences = new LinkedHashMap<String, Long>();
+  record Sequence(String qualifiedName, long increment) {}
+
+  static Map<String, Sequence> sequences(Connection connection, String schema) throws SQLException {
+    var sequences = new LinkedHashMap<String, Sequence>();
+    boolean operations = MigrationVersion.fromVersion(version(connection, schema))
+        .compareTo(MigrationVersion.fromVersion("42")) >= 0;
     try (var query = connection.prepareStatement("""
-        SELECT sequencename, increment_by FROM pg_sequences WHERE schemaname = ? ORDER BY sequencename
+        SELECT schemaname, sequencename, increment_by FROM pg_sequences
+        WHERE schemaname = ? OR (? AND schemaname = 'operations') ORDER BY sequencename
         """)) {
       query.setString(1, schema);
+      query.setBoolean(2, operations);
       try (var rows = query.executeQuery()) {
-        while (rows.next()) sequences.put(rows.getString(1), rows.getLong(2));
+        while (rows.next()) sequences.put(rows.getString(2),
+            new Sequence(name(rows.getString(1), rows.getString(2)), rows.getLong(3)));
       }
     }
     return sequences;
