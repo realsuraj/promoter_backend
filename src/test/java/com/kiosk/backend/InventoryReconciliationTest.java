@@ -134,6 +134,54 @@ class InventoryReconciliationTest {
         .andExpect(status().isBadRequest());
   }
 
+  @Test void earlierSalesAreInformationalAndRespectKioskStatusAndIstBoundaries() throws Exception {
+    var day = today.minusDays(1);
+    var midnight = day.atStartOfDay(zone).withZoneSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    db.update("INSERT INTO locations(id,name) VALUES('other','Other')");
+    db.update("""
+        INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,location_id) VALUES
+        ('a','a','staff',?,20,'CONFIRMED','kiosk'),('b','b','staff',?,20,'CONFIRMED','kiosk'),
+        ('c','c','staff',?,20,'REJECTED','kiosk'),('d','d','staff',?,20,'CONFIRMED','other'),
+        ('e','e','staff',?,20,'CONFIRMED','kiosk'),('f','f','staff',?,20,'CONFIRMED','kiosk')
+        """,midnight,midnight.minusSeconds(1),midnight,midnight,midnight,midnight.plusDays(1).plusNanos(1000000));
+    db.update("UPDATE sales SET deleted_at=?,deleted_by='owner' WHERE id='e'",midnight);
+    db.update("""
+        INSERT INTO sale_items(id,sale_id,product_id,product_name,quantity,unit_price,children_json)
+        SELECT id,id,'pack','Wafer pack',2,10,'[{"productId":"mini","productName":"Mini","quantity":8}]' FROM sales
+        """);
+    for (var end : List.of(day,today)) {
+      var response = mvc.perform(get(REPORT).param("from",day.toString()).param("to",end.toString())
+          .param("locationId","kiosk").requestAttr("principal",OWNER))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.earlierSales.length()").value(2))
+          .andExpect(jsonPath("$.earlierSales[0].pieces").value(8))
+          .andExpect(jsonPath("$.earlierSales[1].units").value(2));
+      if (end.equals(today)) response.andExpect(jsonPath("$.rows[0].salesOutward").value(0))
+          .andExpect(jsonPath("$.rows[0].systemClosing").value(100))
+          .andExpect(jsonPath("$.rows[0].unexplainedDifference").value(0));
+      else response.andExpect(jsonPath("$.available").value(false));
+    }
+  }
+
+  @Test void closingWatchDistinguishesExplicitZeroFromMissingAndExcludesLaterUpdates() throws Exception {
+    var date = today.minusDays(1);
+    var start = date.atStartOfDay(zone).toOffsetDateTime();
+    db.update("INSERT INTO locations(id,name) VALUES('other','Other')");
+    db.update("""
+        INSERT INTO kiosk_stock_history(product_id,location_id,observed_at,balance) VALUES
+        ('pack','kiosk',?,0),('pack','kiosk',?,12),('pack','other',?,7)
+        """,start.minusDays(2),start.plusDays(1),start.plusDays(1));
+    String url = "/api/v1/admin/kiosk-stock-closing";
+    mvc.perform(get(url).param("date",date.toString()).requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(1))
+        .andExpect(jsonPath("$[0].locationId").value("kiosk")).andExpect(jsonPath("$[0].stock").value(0));
+    mvc.perform(get(url).param("date",today.plusDays(1).toString()).requestAttr("principal",OWNER))
+        .andExpect(status().isBadRequest());
+    mvc.perform(get(url).param("date",date.toString()).requestAttr("principal",PROMOTER))
+        .andExpect(status().isForbidden());
+    mvc.perform(get(REPORT).param("date",today.toString()).param("locationId","other").requestAttr("principal",OWNER))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].recorded").value(false));
+  }
+
   @Test void quietDaysCarryForwardAndOnlyStockIncreasesAreInward() throws Exception {
     var day = today.minusDays(1);
     var start = day.atStartOfDay(zone).toOffsetDateTime();
