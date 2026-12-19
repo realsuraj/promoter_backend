@@ -64,7 +64,7 @@ final class FinanceController {
                  COALESCE(sum(quantity),0)::text AS quantity,
                  COALESCE(sum(alt_quantity),0)::text AS alt_quantity,
                  COALESCE(sum(value),0)::text AS value
-          FROM finance_daily %2$s
+          FROM finance.finance_daily %2$s
           GROUP BY GROUPING SETS ((), (date_trunc('month', transaction_date)), (%1$s))
         )
         SELECT * FROM grouped WHERE kind <> 'group'
@@ -110,7 +110,7 @@ final class FinanceController {
         db.execute((ConnectionCallback<Long>) connection -> {
           try {
             return connection.unwrap(PGConnection.class).getCopyAPI().copyOut(
-                "COPY (SELECT " + exportColumns() + " FROM finance_entries " + where.forCopy() +
+                "COPY (SELECT " + exportColumns() + " FROM finance.finance_entries " + where.forCopy() +
                     ") TO STDOUT WITH (FORMAT csv, HEADER true)", output);
           } catch (IOException error) {
             throw new UncheckedIOException(error);

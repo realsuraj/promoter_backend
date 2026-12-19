@@ -7,7 +7,6 @@ import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
-import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.awt.image.BufferedImage;
@@ -23,27 +22,24 @@ import java.util.zip.ZipEntry;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
-/** Opt-in PostgreSQL dialect test. Uses two uniquely named synthetic schemas, never the application's schema. */
+/** Opt-in PostgreSQL dialect test using two disposable databases. */
 @EnabledIfEnvironmentVariable(named="KIOSK_RESTORE_TEST_JDBC_URL", matches=".+")
 class UploadedBackupRestorePostgresTest {
   @TempDir Path work;
 
   @Test void restoresUploadedDataAndPhotosAcrossSchemasAndRollsBackInvalidArchive() throws Exception {
-    String url = System.getenv("KIOSK_RESTORE_TEST_JDBC_URL");
-    assertTrue(url.matches("jdbc:postgresql://(?:127\\.0\\.0\\.1|localhost):[0-9]+/[A-Za-z0-9_]+"),"Only a local PostgreSQL database without URL options may be used.");
-    String user = System.getenv("KIOSK_RESTORE_TEST_DB_USER"), password = System.getenv("KIOSK_RESTORE_TEST_DB_PASSWORD");
-    String suffix = UUID.randomUUID().toString().replace("-","");
-    String sourceSchema = "restore_test_src_" + suffix, targetSchema = "restore_test_dst_" + suffix;
-    var base = new JdbcTemplate(new DriverManagerDataSource(url,user,password));
-    var source = new DriverManagerDataSource(url + "?currentSchema=" + sourceSchema,user,password);
-    var target = new DriverManagerDataSource(url + "?currentSchema=" + targetSchema,user,password);
-    try {
+    String sourceSchema = "restore_source", targetSchema = "restore_target";
+    try (var sourceDatabase = new PostgresTestDatabase(sourceSchema);
+         var targetDatabase = new PostgresTestDatabase(targetSchema)) {
+      var source = sourceDatabase.dataSource();
+      var target = targetDatabase.dataSource();
       Flyway.configure().dataSource(source).schemas(sourceSchema).defaultSchema(sourceSchema).load().migrate();
       Flyway.configure().dataSource(target).schemas(targetSchema).defaultSchema(targetSchema).load().migrate();
       var sourceDb = new JdbcTemplate(source);
       var targetDb = new JdbcTemplate(target);
       seed(sourceDb,"backup-owner","backup-kiosk",90);
       seed(targetDb,"local-owner","local-kiosk",15);
+      sourceDb.update("INSERT INTO finance.finance_entries (transaction_date, brand, city, region, state) VALUES ('2026-01-01', 'Saved finance row', '', '', '')");
       sourceDb.update("INSERT INTO auth_sessions(id,user_id,refresh_token_hash,expires_at_epoch_ms) VALUES('saved-session','backup-owner','unused',9999999999999)");
       targetDb.update("INSERT INTO auth_sessions(id,user_id,refresh_token_hash,expires_at_epoch_ms) VALUES('current-session','local-owner','local',9999999999999)");
       String photo = UUID.randomUUID().toString();
@@ -76,6 +72,7 @@ class UploadedBackupRestorePostgresTest {
       assertInstanceOf(org.springframework.web.server.ResponseStatusException.class,invalid.getCause());
       assertTrue(invalid.getCause().getMessage().contains("referenced promoter photo is missing"));
       assertEquals(15,targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='local-kiosk'",Integer.class));
+      assertEquals(0,targetDb.queryForObject("SELECT count(*) FROM finance.finance_entries",Integer.class));
       assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM auth_sessions",Integer.class));
       assertFalse(Files.exists(targetImages.resolve("profile").resolve(photo+".jpg")));
 
@@ -85,6 +82,7 @@ class UploadedBackupRestorePostgresTest {
       assertEquals("backup-owner",result.restoredAdmin());
       assertEquals(0,targetDb.queryForObject("SELECT COUNT(*) FROM locations WHERE id='local-kiosk'",Integer.class));
       assertEquals(90,targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='backup-kiosk'",Integer.class));
+      assertEquals("Saved finance row",targetDb.queryForObject("SELECT brand FROM finance.finance_entries",String.class));
       assertEquals(0,targetDb.queryForObject("SELECT COUNT(*) FROM auth_sessions",Integer.class));
       assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM uploaded_backup",Integer.class));
       assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM audit_events WHERE resource='BACKUP' AND action='IMPORT'",Integer.class));
@@ -97,11 +95,6 @@ class UploadedBackupRestorePostgresTest {
         String csv = new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(csv.contains("local-kiosk"));
         assertFalse(csv.contains("backup-kiosk"));
-      }
-    } finally {
-      for (String schema : new String[]{sourceSchema,targetSchema}) {
-        assertTrue(schema.matches("restore_test_(src|dst)_[0-9a-f]{32}"));
-        base.execute("DROP SCHEMA IF EXISTS " + BackupDatabase.quote(schema) + " CASCADE");
       }
     }
   }

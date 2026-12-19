@@ -83,10 +83,10 @@ final class BackupArchive {
     metadata.setProperty("version", BackupDatabase.version(connection, schema));
 
     var copy = connection.unwrap(PGConnection.class).getCopyAPI();
-    for (String table : BackupDatabase.tables(connection, schema)) {
+    for (var table : BackupDatabase.tables(connection, schema).entrySet()) {
       if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-      zip.putNextEntry(new ZipEntry("database/" + table + ".csv"));
-      copy.copyOut("COPY " + BackupDatabase.name(schema, table)
+      zip.putNextEntry(new ZipEntry("database/" + table.getKey() + ".csv"));
+      copy.copyOut("COPY " + table.getValue()
           + " TO STDOUT WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", zip);
       zip.closeEntry();
     }

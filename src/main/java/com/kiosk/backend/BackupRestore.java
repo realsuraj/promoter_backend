@@ -13,6 +13,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.zip.ZipFile;
@@ -103,14 +104,14 @@ final class BackupRestore {
     }
   }
 
-  static java.util.List<String> validateTables(Connection connection, Set<String> entries, String schema, String version)
+  static Map<String, String> validateTables(Connection connection, Set<String> entries, String schema, String version)
       throws SQLException, IOException {
     if (!version.equals(BackupDatabase.version(connection, schema))) {
       throw new IOException("The backup migration version is unavailable in this backend build.");
     }
     var tables = BackupDatabase.tables(connection, schema);
     var expected = new HashSet<String>();
-    for (String table : tables) expected.add("database/" + table + ".csv");
+    for (String table : tables.keySet()) expected.add("database/" + table + ".csv");
     var actual = new HashSet<>(entries);
     actual.removeIf(name -> !name.startsWith("database/") || MANIFEST.equals(name));
     if (!actual.equals(expected)) throw new IOException("Backup tables do not match the migrated schema.");
@@ -138,18 +139,20 @@ final class BackupRestore {
     try (var statement = connection.createStatement()) {
       for (String key : foreignKeys) statement.execute(key + " DEFERRABLE INITIALLY IMMEDIATE");
       statement.execute("SET CONSTRAINTS ALL DEFERRED");
-      statement.execute("TRUNCATE " + String.join(", ", tables.stream()
-          .map(table -> BackupDatabase.name(schema, table)).toList()));
-      String stockTable = tables.contains("kiosk_stock_history") ? BackupDatabase.name(schema, "product_location_stock") : null;
+      statement.execute("TRUNCATE " + String.join(", ", tables.values()));
+      String stockTable = tables.containsKey("kiosk_stock_history") ? tables.get("product_location_stock") : null;
       if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " DISABLE TRIGGER kiosk_stock_history_trigger");
-      for (String table : tables) {
-        try (var csv = zip.getInputStream(zip.getEntry("database/" + table + ".csv"))) {
-          copy.copyIn("COPY " + BackupDatabase.name(schema, table)
+      String historyTable = tables.containsKey("kiosk_daily_stock") ? tables.get("kiosk_stock_history") : null;
+      if (historyTable != null) statement.execute("ALTER TABLE " + historyTable + " DISABLE TRIGGER kiosk_daily_stock_trigger");
+      for (var table : tables.entrySet()) {
+        try (var csv = zip.getInputStream(zip.getEntry("database/" + table.getKey() + ".csv"))) {
+          copy.copyIn("COPY " + table.getValue()
               + " FROM STDIN WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", csv);
         }
       }
       statement.execute("SET CONSTRAINTS ALL IMMEDIATE");
       if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
+      if (historyTable != null) statement.execute("ALTER TABLE " + historyTable + " ENABLE TRIGGER kiosk_daily_stock_trigger");
       for (String key : foreignKeys) statement.execute(key + " NOT DEFERRABLE");
       for (String sequence : BackupDatabase.sequences(connection, schema).keySet()) {
         long next = Long.parseLong(manifest.getProperty("sequence." + sequence));

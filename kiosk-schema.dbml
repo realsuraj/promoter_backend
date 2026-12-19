@@ -525,6 +525,19 @@ Table kiosk_stock_history {
   Note: 'One balance snapshot per stock change batch, kiosk and product. Opening stock is the latest balance before the selected day begins in Asia/Kolkata.'
 }
 
+Table kiosk_daily_stock {
+  location_id varchar(80) [not null]
+  product_id varchar(36) [not null]
+  business_date date [not null]
+  closing_stock integer [not null]
+  observed_at timestamptz [not null]
+  history_id bigint [not null]
+  indexes {
+    (location_id, product_id, business_date) [pk]
+  }
+  Note: 'Last observed balance per IST day. Days without changes carry the previous close forward.'
+}
+
 Table kiosk_inventory_tracking {
   id integer [pk]
   started_at timestamptz [not null]
@@ -687,7 +700,7 @@ Table notification_low_stock {
 // A Super Admin creates Finance accounts in Admins. Finance, Admin and Super Admin can access the Finance dashboard and export finance entries.
 // Dashboard data flow: finance_entries -> finance_daily -> Finance dashboard.
 
-Table finance_imports {
+Table finance.finance_imports {
   id uuid [pk]
   filename varchar(255) [not null]
   file_sha256 char(64) [not null]
@@ -698,9 +711,9 @@ Table finance_imports {
   error text
 
   indexes {
-    // CREATE UNIQUE INDEX finance_import_digest_idx ON public.finance_imports USING btree (file_sha256) WHERE (status <> 'FAILED'::text)
+    // CREATE UNIQUE INDEX finance_import_digest_idx ON finance.finance_imports USING btree (file_sha256) WHERE (status <> 'FAILED'::text)
     (created_at [desc], id [desc]) [name: 'finance_import_history_idx']
-    // CREATE INDEX finance_import_queue_idx ON public.finance_imports USING btree (created_at, id) WHERE (status = 'QUEUED'::text)
+    // CREATE INDEX finance_import_queue_idx ON finance.finance_imports USING btree (created_at, id) WHERE (status = 'QUEUED'::text)
   }
 
   checks {
@@ -710,7 +723,7 @@ Table finance_imports {
   Note: 'Finance import history. uploaded_by records the uploader ID for audit purposes.'
 }
 
-Table finance_entries {
+Table finance.finance_entries {
   source_name text
   transaction_date date [not null]
   party_name text
@@ -730,12 +743,12 @@ Table finance_entries {
   region text [not null]
   state text [not null]
 
-  // CREATE INDEX finance_entries_date_idx ON public.finance_entries USING brin (transaction_date) WITH (pages_per_range='32', autosummarize='on')
+  // CREATE INDEX finance_entries_date_idx ON finance.finance_entries USING brin (transaction_date) WITH (pages_per_range='32', autosummarize='on')
 
   Note: 'Standalone Finance department transactions. City, region and state are fields from the finance import.'
 }
 
-Table finance_daily {
+Table finance.finance_daily {
   transaction_date date [not null]
   brand text [not null]
   city text [not null]

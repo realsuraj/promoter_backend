@@ -62,18 +62,22 @@ class InventoryReconciliationController {
     var end = to.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
     if (!end.isAfter(started)) return new Report(singleDate,from,to,started,false,false,List.of());
     boolean partial = start.isBefore(started);
-    var opening = partial ? baseline(locationId) : historyBalances(locationId, start);
-    var closing = to.equals(now.toLocalDate()) ? currentBalances(locationId) : historyBalances(locationId,end);
+    var opening = partial ? baseline(locationId) : dailyBalances(locationId, from.minusDays(1));
+    var closing = to.equals(now.toLocalDate()) ? currentBalances(locationId) : dailyBalances(locationId,to);
 
     var movements = new HashMap<String, Map<String,Long>>();
     var countEvents = new HashMap<String,Long>();
     var countVariances = new HashMap<String,Long>();
     db.query("""
-        SELECT product_id,kind,SUM(delta) AS delta,COUNT(*) AS entries,
+        SELECT product_id,movement_kind AS kind,SUM(delta) AS delta,COUNT(*) AS entries,
                SUM(CASE WHEN delta<>0 THEN 1 ELSE 0 END) AS nonzero_entries
-        FROM kiosk_inventory_movements
-        WHERE location_id=? AND kind <> 'OPENING' AND occurred_at >= ? AND occurred_at < ?
-        GROUP BY product_id,kind
+        FROM (
+          SELECT product_id,delta,
+            CASE WHEN kind='ADJUSTMENT' AND delta>0 THEN 'INWARD' ELSE kind END AS movement_kind
+          FROM kiosk_inventory_movements
+          WHERE location_id=? AND kind <> 'OPENING' AND occurred_at >= ? AND occurred_at < ?
+        ) AS classified
+        GROUP BY product_id,movement_kind
         """, rs -> {
       String productId = rs.getString("product_id"), kind = rs.getString("kind");
       movements.computeIfAbsent(productId, ignored -> new HashMap<>()).put(kind,rs.getLong("delta"));
@@ -125,11 +129,11 @@ class InventoryReconciliationController {
   private Map<String,Long> baseline(String location) {
     return balances("SELECT product_id,delta AS balance FROM kiosk_inventory_movements WHERE location_id=? AND kind='OPENING'", location);
   }
-  private Map<String,Long> historyBalances(String location, OffsetDateTime cutoff) {
+  private Map<String,Long> dailyBalances(String location, LocalDate cutoff) {
     return balances("""
         SELECT product_id,balance FROM (
-          SELECT product_id,balance,ROW_NUMBER() OVER(PARTITION BY product_id ORDER BY observed_at DESC,id DESC) AS rn
-          FROM kiosk_stock_history WHERE location_id=? AND observed_at < ?
+          SELECT product_id,closing_stock AS balance,ROW_NUMBER() OVER(PARTITION BY product_id ORDER BY business_date DESC) AS rn
+          FROM kiosk_daily_stock WHERE location_id=? AND business_date <= ?
         ) AS balances WHERE rn=1
         """, location,cutoff);
   }
