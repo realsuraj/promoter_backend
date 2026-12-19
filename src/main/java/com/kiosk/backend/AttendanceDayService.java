@@ -137,13 +137,20 @@ final class AttendanceDayService {
     var reports=db.queryForList("""
         SELECT r.*, p.image_url AS punch_in_photo_url
         FROM presence_reports r JOIN attendance_days d ON d.id=r.attendance_day_id
-        LEFT JOIN promoter_photos p ON p.promoter_id=r.promoter_id AND p.upload_id=r.source_presence_id
+        LEFT JOIN promoter_photos p ON p.promoter_id=r.promoter_id AND p.punch_id=r.source_presence_id
           AND p.kind='PUNCH_IN'
         WHERE d.work_date>=? AND d.work_date<=? AND r.deleted_at IS NULL
-        """ + (promoterId==null ? "" : " AND d.promoter_id=?") + " ORDER BY r.checked_in_at,r.id",
+        """ + (promoterId==null ? "" : " AND d.promoter_id=?") + " ORDER BY r.checked_in_at,r.id,p.uploaded_at,p.id",
         promoterId==null ? dateRange : new Object[]{dateRange[0],dateRange[1],promoterId});
+    var images = new HashMap<Object,List<String>>();
+    var seenReports = new HashSet<Object>();
     var reportsByDay=new HashMap<Key,List<Map<String,Object>>>();
     for(var report:reports) {
+      var id = report.get("id");
+      var urls = images.computeIfAbsent(id, ignored -> new ArrayList<>());
+      if (report.get("punch_in_photo_url") instanceof String url) urls.add(url);
+      if (!seenReports.add(id)) continue;
+      report.put("photo_urls", urls);
       var key=dayKeys.get(report.get("attendance_day_id"));
       if(key!=null) reportsByDay.computeIfAbsent(key,ignored -> new ArrayList<>()).add(report);
     }
@@ -259,6 +266,7 @@ final class AttendanceDayService {
     var work=workTime(samples,reports);
     result.put("workMinutes",work.minutes());
     result.put("firstPunchInAt",work.firstPunch()==null ? null : work.firstPunch().toString());
+    result.put("punchInPhotoUrls",reports.stream().flatMap(r -> ((List<?>)r.get("photo_urls")).stream()).toList());
     result.put("punchInPhotoUrl",reports.stream().map(r -> r.get("punch_in_photo_url"))
         .filter(Objects::nonNull).findFirst().orElse(null));
     // Older mobile builds still read the original attendance total fields.

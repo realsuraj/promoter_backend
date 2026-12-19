@@ -15,7 +15,7 @@ import java.util.*;
 @RequestMapping("/api/v1/admin/admins")
 class AdminManagementController {
   private static final Set<String> MANAGER_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER);
-  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE, AccessRoles.ASM);
+  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE, AccessRoles.ASM, AccessRoles.STORE_MANAGER);
   private final JdbcTemplate database;
   private final BCryptPasswordEncoder encoder;
   private final AuditEvents audit;
@@ -30,6 +30,7 @@ class AdminManagementController {
 
   record CreateAdmin(String login,String name,String password,String role) {}
   record EditAdmin(String login, String name, String role) {}
+  record PasswordReset(String password) {}
 
   private Principal requireSuperAdmin(HttpServletRequest request) {
     if (!(request.getAttribute("principal") instanceof Principal user) || !"SUPER_ADMIN".equals(user.role()))
@@ -42,8 +43,43 @@ class AdminManagementController {
     requireSuperAdmin(request);
     return database.queryForList("""
         SELECT id,login,display_name AS name,role FROM authenticated_users
-        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM') ORDER BY LOWER(display_name),LOWER(login),id
+        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','STORE_MANAGER') ORDER BY LOWER(display_name),LOWER(login),id
         """);
+  }
+
+  @GetMapping("/mobile-users")
+  List<Map<String,Object>> mobileUsers(HttpServletRequest request) {
+    requireSuperAdmin(request);
+    return database.queryForList("""
+        SELECT u.id,u.login,u.display_name AS name,u.role,
+          CASE WHEN u.role='PROMOTER' THEN p.status ELSE 'Active' END AS status
+        FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id
+        WHERE u.role IN ('PROMOTER','ASM','STORE_MANAGER')
+        ORDER BY LOWER(u.display_name),LOWER(u.login),u.id
+        """);
+  }
+
+  @Transactional
+  @PatchMapping("/{id}/mobile-password")
+  @ResponseStatus(HttpStatus.NO_CONTENT)
+  void resetMobilePassword(HttpServletRequest request,@PathVariable String id,@RequestBody PasswordReset body) {
+    var actor = requireSuperAdmin(request);
+    var rows = database.queryForList("""
+        SELECT id,display_name,role,promoter_id FROM app_users
+        WHERE id=? AND role IN ('PROMOTER','ASM','STORE_MANAGER') FOR UPDATE
+        """,id);
+    if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Mobile account not found.");
+    var account = rows.get(0);
+    boolean promoter = "PROMOTER".equals(account.get("role"));
+    String password = Objects.toString(body.password(),"");
+    int minimum = promoter ? 8 : 12;
+    if (password.isBlank() || password.length()<minimum || password.getBytes(StandardCharsets.UTF_8).length>72)
+      throw invalid("Use a password of at least "+minimum+" characters and at most 72 bytes.");
+    database.update("UPDATE app_users SET password_hash=? WHERE id=?",encoder.encode(password),id);
+    tokens.revokeSessions(id);
+    audit.record(actor,AuditEvents.Action.CHANGE_PASSWORD,
+        promoter ? AuditEvents.Resource.PROMOTER : AuditEvents.Resource.ADMIN,
+        promoter ? account.get("promoter_id").toString() : id,account.get("display_name").toString(),Map.of());
   }
 
   @Transactional
@@ -57,7 +93,7 @@ class AdminManagementController {
       throw invalid("Use an initial password of at least 12 characters and at most 72 bytes.");
     String role = Objects.toString(body.role(), "");
     if (!ASSIGNABLE_ROLES.contains(role))
-      throw invalid("Select Promoter Manager, Inventory Manager, Finance, or ASM.");
+      throw invalid("Select Promoter Manager, Inventory Manager, Finance, ASM, or Store Manager.");
     String id=UUID.randomUUID().toString();
     try {
       database.update("""
@@ -80,7 +116,7 @@ class AdminManagementController {
         SELECT u.login, u.display_name AS name, u.role AS stored_role,
                CASE WHEN s.user_id IS NULL THEN u.role ELSE 'SUPER_ADMIN' END AS role
         FROM app_users u LEFT JOIN super_admins s ON s.user_id = u.id
-        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE','ASM')
+        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE','ASM','STORE_MANAGER')
         FOR UPDATE OF u
         """, id);
     if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Admin account not found.");

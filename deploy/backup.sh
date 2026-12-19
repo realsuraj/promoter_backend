@@ -49,6 +49,10 @@ backup() (
   if [ "$field_exists" = t ]; then
     set -- "$@" --schema=field_ops
   fi
+  operations_exists=$(psql -X --no-password -At -v ON_ERROR_STOP=1 -c "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'operations')") || exit 1
+  if [ "$operations_exists" = t ]; then
+    set -- "$@" --schema=operations
+  fi
   pg_dump "$@" --strict-names --format=custom --no-password --lock-wait-timeout=30s --file="$partial" || exit 1
   pg_restore --exit-on-error --file=- "$partial" > /dev/null || exit 1
   # Reserve a slot only after the new dump has passed validation.

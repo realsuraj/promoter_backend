@@ -34,11 +34,11 @@ class PromoterPhotosController {
   }
 
   record Submission(String uploadId, String kind, String source, String capturedAt, Double latitude,
-                    Double longitude, Double accuracyMeters, String locationAt, String note) {}
+                    Double longitude, Double accuracyMeters, String locationAt, String note, String punchId) {}
   record Photo(String id, String kind, String source, String imageUrl, String promoterId, String promoterName,
                String employeeCode, String locationId, String locationName, String timezone, Instant capturedAt,
                Instant uploadedAt, Double latitude, Double longitude, Double accuracyMeters, Instant locationAt,
-               String note) {}
+               String note, String punchId) {}
   record GalleryPage(List<Photo> items, String nextBefore) {}
 
   @PostMapping(value = "/promoter/photos", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
@@ -49,20 +49,23 @@ class PromoterPhotosController {
     String promoterId = actor.promoterId();
     String uploadId = uuid(submission.uploadId()).toString();
     String kind = kind(submission.kind());
-    // For a punch-in photo, the upload ID is the device's punch ID. Punches
-    // and photos can sync independently, and retries only save one photo.
+    // The punch and its captures can arrive independently. Each capture has its own retry key.
+    boolean punch = "PUNCH_IN".equals(kind);
+    boolean issue = "ISSUE".equals(kind);
+    String punchId = punch ? uuid(submission.punchId()).toString() : null;
     var locks = db.queryForList("SELECT id FROM promoters WHERE id=? FOR UPDATE", String.class, promoterId);
     if (locks.isEmpty()) throw missing();
     var existing = db.query("SELECT * FROM promoter_photos WHERE promoter_id=? AND upload_id=?",
         PromoterPhotosController::photo, promoterId, uploadId);
     if (!existing.isEmpty()) {
-      if (!kind.equals(existing.get(0).kind())) throw invalid("Photo upload ID already used.");
+      if (!kind.equals(existing.get(0).kind()) || !Objects.equals(punchId, existing.get(0).punchId())) throw invalid("Photo upload ID already used.");
       return existing.get(0);
     }
 
-    boolean work = "WORK".equals(kind);
+    boolean work = "WORK".equals(kind) || punch;
     String source = submission.source();
     if (!"CAMERA".equals(source) && !"GALLERY".equals(source)) throw invalid("Choose the camera or gallery.");
+    if ((punch || issue) && !"CAMERA".equals(source)) throw invalid("Take a new camera photo.");
     Instant now = Instant.now();
     OffsetDateTime capturedAt = "CAMERA".equals(source) ? time(submission.capturedAt(), now, "camera time") : null;
     OffsetDateTime locationAt = work ? time(submission.locationAt(), now, "GPS time") : null;
@@ -70,7 +73,10 @@ class PromoterPhotosController {
         || !inRange(submission.accuracyMeters(), 0.01, 10_000) || locationAt.toInstant().isBefore(now.minusSeconds(300)))) {
       throw invalid("A fresh GPS fix is required for a work photo.");
     }
+    if (punch && Math.abs(java.time.Duration.between(capturedAt, locationAt).toSeconds()) > 90)
+      throw invalid("Take another photo with a fresh GPS fix.");
     String note = Objects.toString(submission.note(), "").strip();
+    if (issue && note.isBlank()) throw invalid("Describe the issue.");
     if (note.length() > 300) throw invalid("Enter a note of up to 300 characters.");
     var assignment = db.queryForMap("SELECT name,employee_code,location_id,location,shift_timezone FROM promoter_details WHERE id=?", promoterId);
     if (work && assignment.get("location_id") == null)
@@ -86,14 +92,51 @@ class PromoterPhotosController {
     });
     db.update("""
         INSERT INTO promoter_photos(id,promoter_id,upload_id,kind,source,image_url,promoter_name,employee_code,
-          location_id,location_name,timezone,captured_at,uploaded_at,latitude,longitude,accuracy_meters,location_at,note)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          location_id,location_name,timezone,captured_at,uploaded_at,latitude,longitude,accuracy_meters,location_at,note,punch_id)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """, id.toString(), promoterId, uploadId, kind, source, "/api/v1/photos/" + id,
         assignment.get("name"), assignment.get("employee_code"), assignment.get("location_id"), assignment.get("location"),
         assignment.get("shift_timezone"), capturedAt, Instant.now().atOffset(ZoneOffset.UTC),
         work ? submission.latitude() : null, work ? submission.longitude() : null,
-        work ? submission.accuracyMeters() : null, locationAt, note.isBlank() ? null : note);
+        work ? submission.accuracyMeters() : null, locationAt, note.isBlank() ? null : note, punchId);
     return find(id);
+  }
+
+  record Issue(Photo photo, String mobile, String email, Instant resolvedAt, String resolvedBy, String resolution) {}
+  record Resolution(String note) {}
+
+  @GetMapping("/admin/promoter-issues")
+  List<Issue> issues(HttpServletRequest request, @RequestParam(defaultValue="false") boolean resolved,
+                     @RequestParam(required=false) UUID before) {
+    if (!AccessRoles.isPromoterManager(actor(request).role())) throw forbidden();
+    var args = new ArrayList<Object>();
+    String cursor = "";
+    if (before != null) {
+      var last = find(before);
+      var at = last.uploadedAt().atOffset(ZoneOffset.UTC);
+      cursor = " AND (f.uploaded_at < ? OR (f.uploaded_at = ? AND f.id < ?))";
+      Collections.addAll(args, at, at, last.id());
+    }
+    return db.query("""
+        SELECT f.*, p.mobile, p.email FROM promoter_photos f JOIN promoters p ON p.id=f.promoter_id
+        WHERE f.kind='ISSUE' AND f.resolved_at IS
+        """ + (resolved ? " NOT NULL" : " NULL") + cursor + " ORDER BY f.uploaded_at DESC,f.id DESC LIMIT 25",
+        (row,i) -> new Issue(photo(row,i),row.getString("mobile"),row.getString("email"),
+            readTime(row,"resolved_at"),row.getString("resolved_by"),row.getString("resolution")), args.toArray());
+  }
+
+  @PostMapping("/admin/promoter-issues/{id}/resolve")
+  Map<String,Boolean> resolve(HttpServletRequest request, @PathVariable UUID id, @RequestBody Resolution resolution) {
+    var admin = actor(request);
+    if (!AccessRoles.isPromoterManager(admin.role())) throw forbidden();
+    String note = Objects.toString(resolution.note(),"").strip();
+    if (note.isEmpty() || note.length()>500) throw invalid("Enter a resolution of up to 500 characters.");
+    if (db.update("""
+        UPDATE promoter_photos SET resolved_at=CURRENT_TIMESTAMP, resolved_by=?, resolution=?
+        WHERE id=? AND kind='ISSUE' AND resolved_at IS NULL
+        """,admin.id(),note,id.toString())==0)
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"Issue already resolved or unavailable. Refresh the list.");
+    return Map.of("resolved",true);
   }
 
   @GetMapping("/admin/promoter-photos")
@@ -158,7 +201,7 @@ class PromoterPhotosController {
         row.getString("promoter_id"), row.getString("promoter_name"), row.getString("employee_code"), row.getString("location_id"),
         row.getString("location_name"), row.getString("timezone"), readTime(row, "captured_at"), readTime(row, "uploaded_at"),
         row.getObject("latitude", Double.class), row.getObject("longitude", Double.class), row.getObject("accuracy_meters", Double.class),
-        readTime(row, "location_at"), row.getString("note"));
+        readTime(row, "location_at"), row.getString("note"), row.getString("punch_id"));
   }
 
   private static Instant readTime(ResultSet row, String field) throws SQLException {
@@ -167,7 +210,7 @@ class PromoterPhotosController {
   }
 
   private static String kind(String value) {
-    if ("PROFILE".equals(value) || "WORK".equals(value) || "PUNCH_IN".equals(value)) return value;
+    if ("ISSUE".equals(value) || "PROFILE".equals(value) || "WORK".equals(value) || "PUNCH_IN".equals(value)) return value;
     throw invalid("Choose a profile, work, or punch-in photo.");
   }
 

@@ -40,6 +40,8 @@ class UploadedBackupRestorePostgresTest {
       seed(sourceDb,"backup-owner","backup-kiosk",90);
       seed(targetDb,"local-owner","local-kiosk",15);
       sourceDb.update("UPDATE field_ops.counters SET last_number=7 WHERE tracker='visibility'");
+      sourceDb.update("INSERT INTO field_ops.brands(name) VALUES('Test')");
+      sourceDb.update("INSERT INTO field_ops.stores(name,city) VALUES('Market','Pune')");
       sourceDb.update("""
           INSERT INTO field_ops.activities(tracker,serial_no,asm_name,city,start_date,end_date,status,brand,store_name,display_type,photo,updated_by)
           VALUES ('visibility',7,'Test ASM','Pune','2026-01-01','2026-01-12','Live','Test','Market','Window',?,'backup-owner')

@@ -12,6 +12,7 @@ final class AccessRoles {
     return isAdmin(role) || INVENTORY_MANAGER.equals(role);
   }
   static final String ASM = "ASM";
+  static final String STORE_MANAGER = "STORE_MANAGER";
   static final String FINANCE = "FINANCE";
   static boolean canUseFinance(String role) {
     return isAdmin(role) || FINANCE.equals(role);

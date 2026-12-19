@@ -93,10 +93,10 @@ final class BackupArchive {
     for (var sequence : BackupDatabase.sequences(connection, schema).entrySet()) {
       try (var statement = connection.createStatement();
            var row = statement.executeQuery("SELECT last_value, is_called FROM "
-               + BackupDatabase.name(schema, sequence.getKey()))) {
+               + sequence.getValue().qualifiedName())) {
         row.next();
         long next = row.getLong(1);
-        if (row.getBoolean(2)) next = Math.addExact(next, sequence.getValue());
+        if (row.getBoolean(2)) next = Math.addExact(next, sequence.getValue().increment());
         metadata.setProperty("sequence." + sequence.getKey(), Long.toString(next));
       }
     }

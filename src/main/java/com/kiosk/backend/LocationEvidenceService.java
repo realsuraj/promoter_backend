@@ -20,6 +20,32 @@ class LocationEvidenceService {
 
   LocationEvidenceService(JdbcTemplate database) { this.database = database; }
 
+  List<Map<String,Object>> batch(String promoterId, List<Map<String,Object>> events) {
+    var results = new ArrayList<Map<String,Object>>();
+    for (var event : events) {
+      if (event == null) continue;
+      try {
+        var result = record(promoterId,event);
+        if ("DUPLICATE_SEQUENCE".equals(result.get("status"))) {
+          // A parallel uploader may have committed this exact event between reads.
+          var stored = database.queryForList("SELECT status FROM location_events WHERE promoter_id=? AND event_id=?",
+              String.class,promoterId,event.get("eventId"));
+          if (stored.isEmpty()) {
+            results.add(Map.of("eventId",event.get("eventId"),"error","DUPLICATE_SEQUENCE"));
+            continue;
+          }
+          result = Map.of("eventId",event.get("eventId"),"status",stored.get(0));
+        }
+        results.add(result);
+      } catch (ResponseStatusException ex) {
+        if (ex.getStatusCode().value()!=400) throw ex;
+        // Never acknowledge rejected data, even to older clients.
+        results.add(Map.of("eventId",Objects.toString(event.get("eventId"),""),"error","INVALID_SAMPLE"));
+      }
+    }
+    return results;
+  }
+
   Map<String,Object> record(String promoterId,Map<String,?> event) { return record(promoterId,event,null); }
 
   Map<String, Object> record(String promoterId, Map<String, ?> event,Map<String,Object> issued) {

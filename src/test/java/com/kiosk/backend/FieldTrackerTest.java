@@ -18,7 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class FieldTrackerTest {
   private MockMvc mvc;
-  private String admin,asm,other,finance;
+  private String admin,asm,other,finance,owner,storeManager;
   private final String path="/api/v1/admin/trackers/";
   private final String travel="""
       {"asmName":"Other","city":"Pune","start":"2026-12-28","end":"2027-01-09","purpose":"Visit","status":"Planned"}
@@ -33,6 +33,7 @@ class FieldTrackerTest {
     var migration=new ClassPathResource("db/migration/V38__field_operations.sql")
         .getContentAsString(java.nio.charset.StandardCharsets.UTF_8).replace("REFERENCES app_users","REFERENCES public.app_users");
     new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(migration.getBytes())).execute(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V39__field_masters_and_deletion.sql"), new ClassPathResource("db/migration/V41__mobile_tracker_accounts.sql")).execute(source);
     prepare(new JdbcTemplate(source));
   }
 
@@ -40,14 +41,19 @@ class FieldTrackerTest {
     var encoder=new BCryptPasswordEncoder(4);
     var tokens=new TokenService("tracker-tests-stable-signing-key-32-characters",db,encoder);
     var hash=encoder.encode("test-password");
-    for (var id : new String[]{"admin","one","two","finance"})
+    for (var id : new String[]{"owner","admin","one","two","finance","store-manager"})
       db.update("INSERT INTO app_users(id,login,password_hash,role,display_name) VALUES(?,?,?,?,?)",
-        id,id,hash,id.equals("admin")?"ADMIN":id.equals("finance")?"FINANCE":"ASM",id);
+        id,id,hash,(id.equals("admin")||id.equals("owner"))?"ADMIN":id.equals("finance")?"FINANCE":id.equals("store-manager")?"STORE_MANAGER":"ASM",id);
+    db.update("INSERT INTO super_admins(user_id) VALUES('owner')");
+    owner="Bearer "+tokens.login("owner","test-password").get("accessToken");
     admin="Bearer "+tokens.login("admin","test-password").get("accessToken");
     asm="Bearer "+tokens.login("one","test-password").get("accessToken");
     other="Bearer "+tokens.login("two","test-password").get("accessToken");
     finance="Bearer "+tokens.login("finance","test-password").get("accessToken");
-    mvc=MockMvcBuilders.standaloneSetup(new FieldTrackerController(db,new PromoterPhotoFiles(".")))
+    storeManager="Bearer "+tokens.login("store-manager","test-password","STORE_MANAGER").get("accessToken");
+    Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> tokens.login("store-manager","test-password","ASM"));
+    mvc=MockMvcBuilders.standaloneSetup(new FieldTrackerController(db,new PromoterPhotoFiles(".")),
+        new AdminManagementController(db,encoder,org.mockito.Mockito.mock(AuditEvents.class),tokens))
         .addFilters(new AuthFilter(tokens)).build();
   }
 
@@ -55,9 +61,42 @@ class FieldTrackerTest {
   @org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable(named="KIOSK_RESTORE_TEST_JDBC_URL", matches=".+")
   void verifyOnPostgres() throws Exception {
     try (var pg = new PostgresTestDatabase("tracker_test")) {
-      org.flywaydb.core.Flyway.configure().dataSource(pg.dataSource()).schemas("tracker_test")
-          .defaultSchema("tracker_test").load().migrate();
-      prepare(new JdbcTemplate(pg.dataSource()));
+      var migrations=org.flywaydb.core.Flyway.configure().dataSource(pg.dataSource()).schemas("tracker_test")
+          .defaultSchema("tracker_test");
+      migrations.target("38").load().migrate();
+      var db=new JdbcTemplate(pg.dataSource());
+      db.update("""
+        INSERT INTO field_ops.activities(tracker,serial_no,asm_name,city,start_date,end_date,status,brand,store_name,display_type,updated_by)
+        VALUES('visibility',99,'Historical','Mumbai','2024-01-01','2024-01-03','Completed','Prior','Original','FSU','owner')
+        """);
+      db.update("INSERT INTO locations(id,name) VALUES('prior-location','Prior store')");
+      db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('prior-promoter','PRIOR','Prior promoter','prior-location')");
+      db.update("INSERT INTO products(id,sku,name,price) VALUES('prior-product','PRIOR','Prior product',10)");
+      db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('prior-product','prior-location',5)");
+      migrations.target("latest").load().migrate();
+      Assertions.assertEquals("Prior store", db.queryForObject("SELECT name FROM operations.locations WHERE id='prior-location'",String.class));
+      Assertions.assertEquals(5, db.queryForObject("SELECT stock FROM operations.product_location_stock WHERE product_id='prior-product'",Integer.class));
+      db.update("UPDATE operations.product_location_stock SET stock=9 WHERE product_id='prior-product'");
+      Assertions.assertEquals(9,db.queryForObject("SELECT closing_stock FROM operations.kiosk_daily_stock WHERE product_id='prior-product' ORDER BY business_date DESC LIMIT 1",Integer.class));
+      Assertions.assertEquals("tracker_test",db.queryForObject("SELECT table_schema FROM information_schema.tables WHERE table_name='app_users'",String.class));
+      // A previously configured JDBC URL may name only the identity schema.
+      var hikari = new com.zaxxer.hikari.HikariConfig();
+      hikari.setJdbcUrl(pg.dataSource().getUrl().replace(",operations",""));
+      hikari.setUsername(pg.dataSource().getUsername());
+      hikari.setPassword(pg.dataSource().getPassword());
+      var settings = new java.util.Properties();
+      try (var input = new ClassPathResource("application.properties").getInputStream()) {
+        settings.load(input);
+      }
+      hikari.setConnectionInitSql(settings.getProperty("spring.datasource.hikari.connection-init-sql"));
+      try (var pool = new com.zaxxer.hikari.HikariDataSource(hikari)) {
+        var runtime = new JdbcTemplate(pool);
+        Assertions.assertEquals("Prior store",runtime.queryForObject("SELECT name FROM locations WHERE id='prior-location'",String.class));
+        Assertions.assertEquals("tracker_test",runtime.queryForObject("SELECT current_schema()",String.class));
+      }
+      Assertions.assertEquals("Prior",db.queryForObject("SELECT name FROM field_ops.brands",String.class));
+      Assertions.assertEquals("Original",db.queryForObject("SELECT name FROM field_ops.stores",String.class));
+      prepare(db);
       scopedRecordsOverlapBothYearsAndRejectStaleChanges();
       storePhotosAreProtectedAndRemainOnEdit();
     }
@@ -65,6 +104,28 @@ class FieldTrackerTest {
 
   private MockMultipartFile data(String json) {
     return new MockMultipartFile("activity","activity.json","application/json",json.getBytes());
+  }
+
+  @Test void storeManagerCanOnlySeeVisibilityAndCannotAccessOtherModules() throws Exception {
+    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",storeManager))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.people.length()").value(2));
+    mvc.perform(get(path+"travel").param("year","2026").header("Authorization",storeManager))
+      .andExpect(status().isForbidden());
+    mvc.perform(get("/api/v1/promoter/profile").header("Authorization",storeManager))
+      .andExpect(status().isForbidden());
+  }
+
+  @Test void superAdminCanListAndResetMobileUsers() throws Exception {
+    var url="/api/v1/admin/admins/mobile-users";
+    mvc.perform(get(url).header("Authorization",owner))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3))
+      .andExpect(jsonPath("$[*].password_hash").doesNotExist());
+    mvc.perform(get(url).header("Authorization",admin)).andExpect(status().isForbidden());
+    mvc.perform(patch("/api/v1/admin/admins/store-manager/mobile-password")
+      .header("Authorization",owner).contentType("application/json")
+      .content("{\"password\":\"new-mobile-password\"}")).andExpect(status().isNoContent());
+    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",storeManager))
+      .andExpect(status().isUnauthorized());
   }
 
   @Test void scopedRecordsOverlapBothYearsAndRejectStaleChanges() throws Exception {
@@ -83,6 +144,12 @@ class FieldTrackerTest {
     mvc.perform(multipart(url).file(data(edit)).header("Authorization",asm)).andExpect(status().isOk());
     mvc.perform(multipart(url).file(data(edit)).header("Authorization",asm)).andExpect(status().isConflict());
     mvc.perform(multipart(url).file(data(travel.replace("2027","2025"))).header("Authorization",asm)).andExpect(status().isBadRequest());
+    for (String token : new String[]{admin,asm})
+      mvc.perform(delete(url+"/1?revision=2").header("Authorization",token)).andExpect(status().isForbidden());
+    mvc.perform(delete(url+"/1?revision=1").header("Authorization",owner)).andExpect(status().isConflict());
+    mvc.perform(delete(url+"/1?revision=2").header("Authorization",owner)).andExpect(status().isNoContent());
+    mvc.perform(get(url).param("year","2027").header("Authorization",owner)).andExpect(jsonPath("$.rows").isEmpty());
+    mvc.perform(multipart(url).file(data(travel)).header("Authorization",asm)).andExpect(jsonPath("$.serial").value(2));
   }
 
   @Test void storePhotosAreProtectedAndRemainOnEdit() throws Exception {
@@ -92,6 +159,15 @@ class FieldTrackerTest {
         "store":"Food Square","displayType":"FSU","status":"Live"}
         """;
     var image=new ByteArrayOutputStream();
+    String brand="{\"type\":\"brand\",\"name\":\"Barilla\"}";
+    String store="{\"type\":\"store\",\"name\":\"Food Square\",\"city\":\"Delhi\"}";
+    mvc.perform(post(url+"/masters").contentType("application/json").content(brand).header("Authorization",asm)).andExpect(status().isForbidden());
+    for (String entry : new String[]{brand,store,store.replace("Delhi","Goa")})
+      mvc.perform(post(url+"/masters").contentType("application/json").content(entry).header("Authorization",admin)).andExpect(status().isOk());
+    mvc.perform(post(url+"/masters").contentType("application/json").content(brand.replace("Barilla","barilla")).header("Authorization",admin)).andExpect(status().isConflict());
+    mvc.perform(delete(url+"/masters").contentType("application/json").content(store).header("Authorization",admin)).andExpect(status().isForbidden());
+    mvc.perform(delete(url+"/masters").contentType("application/json").content(store.replace("Delhi","Goa")).header("Authorization",owner)).andExpect(status().isOk());
+    mvc.perform(multipart(url).file(data(row.replace("Delhi","Goa"))).header("Authorization",asm)).andExpect(status().isBadRequest());
     ImageIO.write(new BufferedImage(10,10,BufferedImage.TYPE_INT_RGB),"png",image);
     mvc.perform(multipart(url).file(data(row)).file("photo",new byte[]{1,2}).header("Authorization",admin))
       .andExpect(status().isBadRequest());
@@ -101,6 +177,10 @@ class FieldTrackerTest {
       .andExpect(status().isOk());
     mvc.perform(get(url+"/1/photo").header("Authorization",other)).andExpect(status().isNotFound());
     mvc.perform(get(url+"/1/photo").header("Authorization",asm)).andExpect(status().isOk()).andExpect(content().contentType("image/jpeg"));
+    mvc.perform(delete(url+"/masters").contentType("application/json").content(brand).header("Authorization",owner)).andExpect(status().isConflict());
+    mvc.perform(multipart(url).file(data(row)).file("photo",image.toByteArray()).header("Authorization",admin)).andExpect(status().isOk());
+    mvc.perform(delete(url+"/2?revision=1").header("Authorization",owner)).andExpect(status().isNoContent());
+    mvc.perform(get(url+"/2/photo").header("Authorization",owner)).andExpect(status().isNotFound());
     mvc.perform(multipart(url).file(data(row.replace("{","{\"serial\":1,\"revision\":2,\"removePhoto\":true,"))).header("Authorization",asm))
       .andExpect(status().isOk());
     mvc.perform(get(url+"/1/photo").header("Authorization",admin)).andExpect(status().isNotFound());

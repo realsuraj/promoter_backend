@@ -55,7 +55,7 @@ final class TestDatabaseSchema {
     String photos = new ClassPathResource("db/migration/V20__promoter_photos.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("CHECK (kind IN", "CONSTRAINT promoter_photos_kind_check CHECK (kind IN");
     new ResourceDatabasePopulator(new ByteArrayResource(photos.getBytes(StandardCharsets.UTF_8)),
-        new ClassPathResource("db/migration/V33__punch_in_photos.sql")).execute(source);
+        new ClassPathResource("db/migration/V33__punch_in_photos.sql"), new ClassPathResource("db/migration/V40__promoter_evidence.sql")).execute(source);
     String movements = new ClassPathResource("db/migration/V30__inventory_reconciliation.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("LOCK TABLE product_location_stock IN SHARE ROW EXCLUSIVE MODE;", "")
         .replace("clock_timestamp()", "CURRENT_TIMESTAMP");

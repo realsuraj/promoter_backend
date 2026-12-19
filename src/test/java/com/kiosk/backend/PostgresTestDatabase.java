@@ -19,7 +19,7 @@ final class PostgresTestDatabase implements AutoCloseable {
     String password = System.getenv("KIOSK_RESTORE_TEST_DB_PASSWORD");
     admin = new JdbcTemplate(new DriverManagerDataSource(url, user, password));
     String databaseUrl = url.substring(0, url.lastIndexOf('/') + 1) + name;
-    dataSource = new DriverManagerDataSource(databaseUrl + "?currentSchema=" + schema, user, password);
+    dataSource = new DriverManagerDataSource(databaseUrl + "?currentSchema=" + schema + ",operations", user, password);
     admin.execute("CREATE DATABASE " + BackupDatabase.quote(name));
   }
 
