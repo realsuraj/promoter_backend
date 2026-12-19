@@ -371,8 +371,8 @@ class ApiController {
         String id = location.get("id").toString();
         if (locationIds != null && !locationIds.contains(id)) continue;
         int quantity = stock.getOrDefault(id,0);
-        rows.add(Map.of("locationId",id,"locationName",location.get("name"),"stock",quantity));
-        summary.add(location.get("name") + ": " + quantity);
+        rows.add(Map.of("locationId",id,"locationName",location.get("name"),"stock",quantity,"recorded",stock.containsKey(id)));
+        summary.add(location.get("name") + ": " + (stock.containsKey(id) ? quantity : "Not entered"));
       }
       product.put("stock", stock.values().stream().mapToLong(Integer::longValue).sum());
       product.put("locationStocks", rows);

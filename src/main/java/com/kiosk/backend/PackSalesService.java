@@ -31,6 +31,15 @@ final class PackSalesService {
         : db.queryForList(query+" AND s.promoter_id=?",promoterId));
   }
 
+  Map<String,List<Map<String,Object>>> confirmedItems(String location, LocalDateTime startUtc, LocalDateTime endUtc) {
+    return groupItems(db.queryForList(HISTORY + """
+        JOIN sales s ON s.id=i.sale_id
+        WHERE s.location_id=? AND s.status='CONFIRMED' AND s.deleted_at IS NULL
+          AND s.created_at>=? AND s.created_at<?
+        ORDER BY s.created_at,s.id,i.id
+        """,location,startUtc,endUtc));
+  }
+
   private Map<String,List<Map<String,Object>>> groupItems(List<Map<String,Object>> items) {
     var result = new HashMap<String,List<Map<String,Object>>>();
     for (var item : items) {

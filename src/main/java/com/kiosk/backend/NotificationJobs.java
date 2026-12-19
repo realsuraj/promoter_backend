@@ -199,7 +199,7 @@ class NotificationJobs {
               SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=l.id
             ))
         ), stock AS (
-          SELECT t.*, CAST(COALESCE(k.stock,0) AS BIGINT) AS kiosk_units,
+          SELECT t.*, CAST(k.stock AS BIGINT) AS kiosk_units,
                  CAST(COALESCE(b.boxes,0) AS BIGINT)*COALESCE(t.units_per_box,0)+COALESCE(b.loose_minis,0) AS office_units
           FROM tracked t
           LEFT JOIN product_location_stock k ON k.product_id=t.product_id AND k.location_id=t.location_id

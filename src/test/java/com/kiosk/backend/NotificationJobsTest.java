@@ -114,8 +114,20 @@ class NotificationJobsTest {
   }
 
   @Test
+  void missingKioskBalanceCannotTriggerKioskOrCombinedAlerts() {
+    db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
+    db.update("UPDATE products SET back_office_minimum_stock=0,total_minimum_stock=10 WHERE id='mini'");
+    jobs.deliver(REPORT_TIME);
+    verify(mail, never()).send(anyString(), anyString(), anyString());
+    db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',0)");
+    jobs.deliver(REPORT_TIME.plusMinutes(15));
+    verify(mail).send(anyString(), eq("Low stock alert | 2 balances"), contains("0 minis available"));
+  }
+
+  @Test
   void stockAlertsRetryFailuresAndRearmAfterRecovery() {
     db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
+    db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',0)");
     db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('market','mini',2,2)");
     doThrow(new IllegalStateException("SMTP delivery failed")).doNothing().when(mail).send(anyString(), anyString(), anyString());
 

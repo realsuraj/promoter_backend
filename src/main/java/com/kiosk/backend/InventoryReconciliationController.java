@@ -22,8 +22,26 @@ class InventoryReconciliationController {
   record Tally(int expected, int physical, int variance, String actor, OffsetDateTime at) {}
   record Row(String productId, String name, String sku, long opening, long inward, long salesOutward,
       long reversals, long adjustments, long expectedClosing, long tallyAdjustment, long systemClosing,
-      long unexplainedDifference, long countEvents, long countVariances, Tally latestTally) {}
-  record Report(LocalDate date, LocalDate from, LocalDate to, OffsetDateTime trackingStartedAt, boolean available, boolean partial, List<Row> rows) {}
+      long unexplainedDifference, long countEvents, long countVariances, Tally latestTally, boolean recorded) {}
+  record EarlierSale(String productId, String name, String sku, long units, long pieces) {}
+  record Report(LocalDate date, LocalDate from, LocalDate to, OffsetDateTime trackingStartedAt, boolean available,
+      boolean partial, List<Row> rows, List<EarlierSale> earlierSales) {}
+  record Closing(String locationId, String productId, int stock) {}
+
+  @GetMapping("/kiosk-stock-closing")
+  List<Closing> closing(HttpServletRequest request, @RequestParam LocalDate date) {
+    if (!(request.getAttribute("principal") instanceof Principal actor) || !AccessRoles.isInventoryManager(actor.role()))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Inventory manager access required.");
+    if (date.isAfter(LocalDate.now(ZONE)))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose today or an earlier date.");
+    return db.query("""
+        SELECT location_id,product_id,closing_stock FROM (
+          SELECT location_id,product_id,closing_stock,
+            ROW_NUMBER() OVER(PARTITION BY location_id,product_id ORDER BY business_date DESC) AS rn
+          FROM kiosk_daily_stock WHERE business_date<=?
+        ) balances WHERE rn=1
+        """,(rs,i) -> new Closing(rs.getString(1),rs.getString(2),rs.getInt(3)),date);
+  }
 
   @GetMapping("/inventory-management/reconciliation")
   @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
@@ -60,8 +78,9 @@ class InventoryReconciliationController {
     var started = db.queryForObject("SELECT started_at FROM kiosk_inventory_tracking WHERE id=1", OffsetDateTime.class);
     var start = from.atStartOfDay(ZONE).toOffsetDateTime();
     var end = to.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
-    if (!end.isAfter(started)) return new Report(singleDate,from,to,started,false,false,List.of());
     boolean partial = start.isBefore(started);
+    var earlier = partial ? earlierSales(locationId,start,end.isBefore(started) ? end : started) : List.<EarlierSale>of();
+    if (!end.isAfter(started)) return new Report(singleDate,from,to,started,false,false,List.of(),earlier);
     var opening = partial ? baseline(locationId) : dailyBalances(locationId, from.minusDays(1));
     var closing = to.equals(now.toLocalDate()) ? currentBalances(locationId) : dailyBalances(locationId,to);
 
@@ -120,10 +139,34 @@ class InventoryReconciliationController {
       long expected = initial + inward - sales + reversals + adjustments;
       long actual = closing.getOrDefault(id,0L);
       rows.add(new Row(id,product.get("name").toString(),product.get("sku").toString(),initial,inward,sales,reversals,
-          adjustments,expected,count,actual,actual-expected-count,countEvents.getOrDefault(id,0L),countVariances.getOrDefault(id,0L),tallies.get(id)));
+          adjustments,expected,count,actual,actual-expected-count,countEvents.getOrDefault(id,0L),countVariances.getOrDefault(id,0L),tallies.get(id),
+          closing.containsKey(id) || opening.containsKey(id) || movements.containsKey(id)));
     }
     rows.sort(Comparator.comparing(Row::name).thenComparing(Row::productId));
-    return new Report(singleDate,from,to,started,true,partial,rows);
+    return new Report(singleDate,from,to,started,true,partial,rows,earlier);
+  }
+
+  // Sale dates are UTC timestamps without offsets. A late import can be posted
+  // after the baseline, so these figures never participate in stock arithmetic.
+  private List<EarlierSale> earlierSales(String location, OffsetDateTime start, OffsetDateTime end) {
+    var items = new PackSalesService(db).confirmedItems(location,
+        start.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime(),end.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime());
+    var totals = new TreeMap<String,EarlierSale>();
+    for (var order : items.values()) for (var item : order) {
+      addSale(totals,item,false);
+      if (item.get("children") instanceof List<?> children)
+        for (var child : children) if (child instanceof Map<?,?> piece) addSale(totals,piece,true);
+    }
+    return totals.values().stream().sorted(Comparator.comparing(EarlierSale::name)).toList();
+  }
+
+  private static void addSale(Map<String,EarlierSale> totals, Map<?,?> item, boolean child) {
+    var id = Objects.toString(item.get("productId"),"");
+    var previous = totals.getOrDefault(id,new EarlierSale(id,Objects.toString(item.get("productName"),id),
+        Objects.toString(item.get("sku"),""),0,0));
+    long qty = ((Number)item.get("quantity")).longValue();
+    totals.put(id,new EarlierSale(id,previous.name(),previous.sku(),
+        previous.units() + (child ? 0 : qty),previous.pieces() + (child ? qty : 0)));
   }
 
   private Map<String,Long> baseline(String location) {
