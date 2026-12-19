@@ -39,12 +39,16 @@ class InventoryReconciliationTest {
     };
     // Simulate snapshots from the production PostgreSQL stock-history trigger.
     db.execute("CREATE TABLE kiosk_stock_history (id BIGINT GENERATED ALWAYS AS IDENTITY,product_id VARCHAR(36),location_id VARCHAR(80),observed_at TIMESTAMP WITH TIME ZONE,balance INTEGER)");
+    // H2 casts zoned timestamps to DATE in the session zone. Extract the IST
+    // calendar date explicitly so midnight has the same boundary as PostgreSQL.
     db.execute("""
         CREATE VIEW kiosk_daily_stock AS
         SELECT location_id,product_id,business_date,balance AS closing_stock FROM (
-          SELECT *, CAST(observed_at AT TIME ZONE 'Asia/Kolkata' AS DATE) AS business_date,
-            ROW_NUMBER() OVER(PARTITION BY product_id,location_id,CAST(observed_at AT TIME ZONE 'Asia/Kolkata' AS DATE)
-              ORDER BY observed_at DESC,id DESC) AS rn FROM kiosk_stock_history
+          SELECT *, ROW_NUMBER() OVER(PARTITION BY product_id,location_id,business_date
+              ORDER BY observed_at DESC,id DESC) AS rn FROM (
+            SELECT *, CAST(FORMATDATETIME(observed_at,'yyyy-MM-dd','en','Asia/Kolkata') AS DATE) AS business_date
+            FROM kiosk_stock_history
+          ) dated
         ) d WHERE rn=1
         """);
     db.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk A')");
