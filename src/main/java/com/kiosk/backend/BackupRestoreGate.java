@@ -21,17 +21,19 @@ final class BackupRestoreGate extends OncePerRequestFilter {
 
   static boolean tryBackgroundWork() { return LOCK.readLock().tryLock(); }
   static void finishBackgroundWork() { LOCK.readLock().unlock(); }
+  static boolean tryRestore() throws InterruptedException { return LOCK.writeLock().tryLock(15, TimeUnit.SECONDS); }
+  static void finishRestore() { LOCK.writeLock().unlock(); }
 
   @Override protected boolean shouldNotFilter(HttpServletRequest request) {
-    return !request.getRequestURI().startsWith("/api/v1/");
+    return !request.getRequestURI().startsWith("/api/v1/")
+        || ("POST".equals(request.getMethod()) && UploadedBackupController.RESTORE_PATH.equals(request.getRequestURI()));
   }
 
   @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
       throws ServletException, IOException {
-    boolean restore = "POST".equals(request.getMethod()) && UploadedBackupController.RESTORE_PATH.equals(request.getRequestURI());
-    var lock = restore ? LOCK.writeLock() : LOCK.readLock();
+    var lock = LOCK.readLock();
     boolean acquired;
-    try { acquired = lock.tryLock(restore ? 15 : 0, TimeUnit.SECONDS); }
+    try { acquired = lock.tryLock(0, TimeUnit.SECONDS); }
     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); acquired = false; }
     if (!acquired) {
       response.setStatus(503);

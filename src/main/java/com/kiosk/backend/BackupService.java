@@ -31,7 +31,7 @@ final class BackupService {
   private static final DateTimeFormatter TIMESTAMP =
       DateTimeFormatter.ofPattern("uuuuMMdd'T'HHmmss'Z'").withZone(ZoneOffset.UTC);
   private static final org.slf4j.Logger log = LoggerFactory.getLogger(BackupService.class);
-  private final BackupArchive generator;
+  private final PostgresBackup generator;
   private final Path directory;
   private final Path archive;
   private final java.util.concurrent.ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
@@ -39,15 +39,16 @@ final class BackupService {
   private Status current;
   private int downloads;
 
-  BackupService(BackupArchive generator, @Value("${kiosk.web-backup-dir}") String directory) {
+  BackupService(PostgresBackup generator, @Value("${kiosk.web-backup-dir}") String directory) {
     this.generator = generator;
     this.directory = Path.of(directory).toAbsolutePath().normalize();
-    this.archive = this.directory.resolve("backup.zip");
+    this.archive = this.directory.resolve("backup.dump");
   }
 
   @PostConstruct
   void removeInterruptedBackup() {
     delete(directory.resolve("working.dump"));
+    delete(directory.resolve("backup.zip"));
     delete(archive);
   }
 
@@ -72,7 +73,7 @@ final class BackupService {
       throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Backup storage is unavailable.");
     }
     UUID id = UUID.randomUUID();
-    String filename = "udi-backup-" + TIMESTAMP.format(Instant.now()) + ".zip";
+    String filename = "udi-database-backup-" + TIMESTAMP.format(Instant.now()) + ".dump";
     owner = userId;
     current = new Status(id, State.RUNNING, filename, null);
     worker.execute(() -> generate(id, filename));

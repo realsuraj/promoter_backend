@@ -290,8 +290,10 @@ class ApiController {
   private List<Map<String,Object>> saleRecords(String promoterId) {
     String query = """
         SELECT s.id,s.transaction_id AS "transactionId",s.created_at AS "createdAt",s.total_amount AS "totalAmount",
-               s.status,s.location_id AS "locationId",s.promoter_id AS "promoterId",p.name AS promoter,p.location
+               s.status,s.location_id AS "locationId",s.promoter_id AS "promoterId",s.edit_version AS "editVersion",
+               p.name AS promoter,p.location,l.name AS "saleLocation"
         FROM sales s JOIN promoter_details p ON p.id=s.promoter_id
+        LEFT JOIN locations l ON l.id=s.location_id
         WHERE s.deleted_at IS NULL
         """;
     var sales = promoterId == null ? all(query+" ORDER BY s.created_at DESC")
@@ -304,6 +306,8 @@ class ApiController {
         sale.remove("promoterId");
         sale.remove("promoter");
         sale.remove("location");
+        sale.remove("saleLocation");
+        sale.remove("editVersion");
       }
       sale.put("createdAt",utc);
       sale.put("date",utc.substring(0,10));
@@ -492,6 +496,13 @@ class ApiController {
     sale.remove("deletedAt");
     audit.change(actor,DELETE,SALES,id,sale.get("transactionId").toString(),sale,Map.of(),
         restored.isEmpty() ? Map.of() : Map.of("restoredStock",restored));
+  }
+
+  @Transactional @PatchMapping("/admin/sales/{id}")
+  void editSale(HttpServletRequest request,@PathVariable String id,@RequestBody SaleEdits.Draft draft) {
+    Principal actor=require(request,"SUPER_ADMIN");
+    try { new SaleEdits(db,audit).save(actor,id,draft); }
+    catch (IllegalArgumentException error) { throw new ResponseStatusException(HttpStatus.BAD_REQUEST,error.getMessage()); }
   }
 
   @GetMapping("/admin/attendance")

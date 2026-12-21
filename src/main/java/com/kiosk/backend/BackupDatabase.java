@@ -6,12 +6,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.regex.Pattern;
 
 final class BackupDatabase {
-  static final Pattern PHOTO = Pattern.compile(
-      "images/(profile|work)/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:-thumb)?\\.jpg");
-
   private BackupDatabase() {}
 
   static String quote(String identifier) {

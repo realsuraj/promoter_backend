@@ -50,7 +50,7 @@ final class BackupController {
     try (var stream = download.stream()) {
       audit.record(actor, AuditEvents.Action.EXPORT, AuditEvents.Resource.BACKUP, id.toString(), download.filename(),
           Map.of("bytes", download.bytes()));
-      response.setContentType("application/zip");
+      response.setContentType("application/octet-stream");
       response.setHeader(HttpHeaders.CONTENT_DISPOSITION,
           ContentDisposition.attachment().filename(download.filename()).build().toString());
       response.setHeader("X-Content-Type-Options", "nosniff");
@@ -64,7 +64,7 @@ final class BackupController {
 
   private static Principal superAdmin(Principal actor) {
     if (actor == null || !"SUPER_ADMIN".equals(actor.role())) {
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only super admins can download full backups.");
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Only super admins can manage database backups.");
     }
     return actor;
   }

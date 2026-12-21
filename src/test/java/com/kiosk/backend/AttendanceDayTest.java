@@ -48,6 +48,31 @@ class AttendanceDayTest {
     for(int i=0;i<count;i++) sample("p",day.atTime(9,0).toInstant(ZoneOffset.UTC).plusSeconds(i*900L).toString(),19.076,5,false,i+1);
   }
 
+  @Test void kioskTimeStopsAtStaleSamplesUnusableFixesAndPunchOut() {
+    preparePresence();
+    db.update("UPDATE attendance_days SET presence_interval_minutes=15 WHERE promoter_id='p'");
+    db.update("""
+        INSERT INTO presence_reports(id,source_presence_id,promoter_id,location_id,location_name,
+          checked_in_at,checked_out_at,attendance_day_id)
+        VALUES ('punch','device-punch','p','kiosk','Original kiosk',
+          TIMESTAMP '2026-12-11 09:00:00',TIMESTAMP '2026-12-11 09:50:00','p/2026-12-11')
+        """);
+    sample("p","2026-12-11T08:58:00Z",19.076,5,false,1);
+    sample("p","2026-12-11T09:00:00Z",19.076,5,false,2);
+    sample("p","2026-12-11T09:05:00Z",19.086,5,false,3);
+    sample("p","2026-12-11T09:10:00Z",19.076,5,true,4);
+    sample("p","2026-12-11T09:12:00Z",19.076,5,false,5);
+    sample("p","2026-12-11T09:42:00Z",19.086,5,false,6);
+    sample("p","2026-12-11T09:52:00Z",19.076,5,false,7);
+
+    var live=at("2026-12-11T09:46:00Z").days(day,day,"p").get(0);
+    assertEquals(20*60L,live.get("kioskInSeconds"));
+    assertEquals(9*60L,live.get("kioskOutSeconds"));
+    var completed=at("2026-12-11T10:00:00Z").days(day,day,"p").get(0);
+    assertEquals(20*60L,completed.get("kioskInSeconds"));
+    assertEquals(13*60L,completed.get("kioskOutSeconds"));
+  }
+
   @Test void deviceKioskIsReportedWithoutCreditingVerifiedMinutes() {
     db.update("UPDATE promoters SET latitude=NULL,longitude=NULL WHERE id='p'");
     var event = new HashMap<String,Object>(Map.of("eventId","device-fix","deviceId","phone","sequence",1,

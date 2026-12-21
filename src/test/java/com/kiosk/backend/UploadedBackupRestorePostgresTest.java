@@ -9,11 +9,11 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import java.awt.image.BufferedImage;
-import javax.imageio.ImageIO;
+import org.springframework.mock.web.MockMultipartFile;
+
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.time.OffsetDateTime;
 import java.util.UUID;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -27,7 +27,68 @@ import static org.mockito.Mockito.mock;
 class UploadedBackupRestorePostgresTest {
   @TempDir Path work;
 
-  @Test void restoresUploadedDataAndPhotosAcrossSchemasAndRollsBackInvalidArchive() throws Exception {
+  @Test
+  @EnabledIfEnvironmentVariable(named="KIOSK_NATIVE_RESTORE_TEST", matches="true")
+  void createsAndRestoresNativePostgresDumpAcrossSchemas() throws Exception {
+    String sourceSchema = "native_source", targetSchema = "native_target";
+    try (var sourceDatabase = new PostgresTestDatabase(sourceSchema);
+         var targetDatabase = new PostgresTestDatabase(targetSchema)) {
+      var source = sourceDatabase.dataSource();
+      var target = targetDatabase.dataSource();
+      Flyway.configure().dataSource(source).schemas(sourceSchema).defaultSchema(sourceSchema).load().migrate();
+      Flyway.configure().dataSource(target).schemas(targetSchema).defaultSchema(targetSchema).load().migrate();
+      var sourceDb = new JdbcTemplate(source);
+      var targetDb = new JdbcTemplate(target);
+      seed(sourceDb, "native-owner", "native-kiosk", 42);
+      seed(targetDb, "old-owner", "old-kiosk", 7);
+      sourceDb.update("INSERT INTO uploaded_backup(filename, uploaded_by, archive) VALUES ('older.zip', 'native-owner', ?)", new byte[]{1});
+      sourceDb.execute("CREATE TABLE public.unrelated (id integer)");
+      byte[] bytes;
+      var backups = new BackupService(new PostgresBackup(source, java.util.Objects.toString(source.getPassword(), "")),
+          work.resolve("downloads").toString());
+      try {
+        var started = backups.start("native-owner");
+        var backup = started;
+        for (int polls = 0; backup.state() == BackupService.State.RUNNING && polls < 300; polls++) {
+          Thread.sleep(50);
+          backup = backups.status("native-owner");
+        }
+        assertEquals(BackupService.State.READY, backup.state());
+        var download = backups.open("native-owner", started.id());
+        try (var stream = download.stream()) {
+          assertTrue(download.filename().endsWith(".dump"));
+          bytes = stream.readAllBytes();
+          assertEquals("PGDMP", new String(bytes, 0, 5, StandardCharsets.US_ASCII));
+        } finally {
+          backups.release();
+        }
+        var dump = Files.write(work.resolve("created.dump"), bytes);
+        var sql = work.resolve("created.sql");
+        NativeDatabaseBackup.decode(dump, sql);
+        String contents = Files.readString(sql);
+        assertTrue(contents.contains("COPY native_source.flyway_schema_history"));
+        assertFalse(contents.contains("COPY native_source.uploaded_backup"));
+        assertFalse(contents.contains("COPY public.unrelated"));
+      } finally {
+        backups.shutdown();
+      }
+
+      var actor = new Principal("old-owner", "old-owner", "SUPER_ADMIN", "Old Owner", null);
+      var audit = new AuditEvents(targetDb, new ObjectMapper());
+      var service = new UploadedBackupRestore(target, targetDb, new BackupArchive(), mock(BackupService.class),
+          audit, work.resolve("backups").toString());
+      var transaction = new TransactionTemplate(new DataSourceTransactionManager(target));
+      var file = new MockMultipartFile("archive", "created.dump", "application/octet-stream", bytes);
+      var result = transaction.execute(status -> restore(service, actor, file));
+      assertNotNull(result);
+      assertEquals("native-owner", result.restoredAdmin());
+      assertEquals(42, targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='native-kiosk'", Integer.class));
+      assertEquals(0, targetDb.queryForObject("SELECT count(*) FROM locations WHERE id='old-kiosk'", Integer.class));
+      assertTrue(onlySql(work.resolve("backups/recovery").resolve(result.safetyFilename())).contains("old-kiosk"));
+    }
+  }
+
+  @Test void restoresDatabaseFromWrappedZipAndRollsBackInvalidData() throws Exception {
     String sourceSchema = "restore_source", targetSchema = "restore_target";
     try (var sourceDatabase = new PostgresTestDatabase(sourceSchema);
          var targetDatabase = new PostgresTestDatabase(targetSchema)) {
@@ -46,7 +107,8 @@ class UploadedBackupRestorePostgresTest {
           INSERT INTO field_ops.activities(tracker,serial_no,asm_name,city,start_date,end_date,status,brand,store_name,display_type,photo,updated_by)
           VALUES ('visibility',7,'Test ASM','Pune','2026-01-01','2026-01-12','Live','Test','Market','Window',?,'backup-owner')
           """,new byte[]{1,2,3});
-      sourceDb.update("INSERT INTO finance.finance_entries (transaction_date, brand, city, region, state) VALUES ('2026-01-01', 'Saved finance row', '', '', '')");
+      String financeBrand = "Saved\tfinance\nrow\\.";
+      sourceDb.update("INSERT INTO finance.finance_entries (transaction_date, brand, city, region, state) VALUES ('2026-01-01', ?, '', '', '')", financeBrand);
       sourceDb.update("INSERT INTO auth_sessions(id,user_id,refresh_token_hash,expires_at_epoch_ms) VALUES('saved-session','backup-owner','unused',9999999999999)");
       targetDb.update("INSERT INTO auth_sessions(id,user_id,refresh_token_hash,expires_at_epoch_ms) VALUES('current-session','local-owner','local',9999999999999)");
       String photo = UUID.randomUUID().toString();
@@ -55,56 +117,47 @@ class UploadedBackupRestorePostgresTest {
           INSERT INTO promoter_photos(id,promoter_id,upload_id,kind,source,image_url,promoter_name,employee_code,timezone,uploaded_at)
           VALUES(?, 'staff', ?, 'PROFILE','GALLERY',?,'Test promoter','EMP','Asia/Kolkata',CURRENT_TIMESTAMP)
           """,photo,UUID.randomUUID().toString(),"/api/v1/photos/" + photo);
-      Path sourceImages = work.resolve("source-images"), targetImages = work.resolve("target-images");
-      Files.createDirectories(sourceImages.resolve("profile"));
-      var image = new BufferedImage(2,2,BufferedImage.TYPE_INT_RGB);
-      for (String suffixPart : new String[]{".jpg","-thumb.jpg"})
-        ImageIO.write(image,"jpeg",sourceImages.resolve("profile").resolve(photo+suffixPart).toFile());
-      Path archive = work.resolve("source.zip"), damaged = work.resolve("missing-photo.zip");
-      new BackupArchive(source,sourceImages.toString()).write(archive);
-      try (var zip = new ZipFile(archive.toFile()); var output = new ZipOutputStream(Files.newOutputStream(damaged))) {
-        for (var entry : zip.stream().toList()) {
-          if (entry.getName().equals("images/profile/"+photo+"-thumb.jpg")) continue;
-          output.putNextEntry(new ZipEntry(entry.getName()));
-          try (var input = zip.getInputStream(entry)) { input.transferTo(output); }
-          output.closeEntry();
-        }
+      Path archive = work.resolve("source.zip");
+      try (var connection = source.getConnection()) {
+        new BackupArchive().write(archive, connection);
       }
+      String dump = onlySql(archive);
+      assertTrue(dump.contains("COPY \"operations\".\"promoter_photos\""));
+      String withoutAdmin = dump.replaceFirst("(?m)^backup-owner\\tADMIN\\t1\\t[^\\n]*\\n", "");
+      assertNotEquals(dump, withoutAdmin);
       var actor = new Principal("local-owner","local-owner","SUPER_ADMIN","Local Owner",null);
       var audit = new AuditEvents(targetDb,new ObjectMapper());
-      var service = new UploadedBackupRestore(target,targetDb,new BackupArchive(target,targetImages.toString()),mock(BackupService.class),audit,targetImages.toString(),work.resolve("backups").toString());
+      var service = new UploadedBackupRestore(target,targetDb,new BackupArchive(),mock(BackupService.class),audit,work.resolve("backups").toString());
       var transaction = new TransactionTemplate(new DataSourceTransactionManager(target));
-      OffsetDateTime uploadedAt = saveArchive(targetDb,damaged);
-      var invalid = assertThrows(IllegalStateException.class,() -> transaction.execute(status -> restore(service,actor,uploadedAt)));
+      var missingAdmin = multipartZip("missing-admin.zip", withoutAdmin);
+      var invalid = assertThrows(IllegalStateException.class,() -> transaction.execute(status -> restore(service,actor,missingAdmin)));
       assertInstanceOf(org.springframework.web.server.ResponseStatusException.class,invalid.getCause());
-      assertTrue(invalid.getCause().getMessage().contains("referenced promoter photo is missing"));
+      assertTrue(invalid.getCause().getMessage().contains("super admin account"));
       assertEquals(15,targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='local-kiosk'",Integer.class));
       assertEquals(0,targetDb.queryForObject("SELECT count(*) FROM finance.finance_entries",Integer.class));
       assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM auth_sessions",Integer.class));
-      assertFalse(Files.exists(targetImages.resolve("profile").resolve(photo+".jpg")));
-
-      OffsetDateTime validUpload = saveArchive(targetDb,archive);
-      var result = transaction.execute(status -> restore(service,actor,validUpload));
+      var unsupported = multipartZip("invalid.zip", dump + "DROP TABLE locations;\n");
+      assertThrows(IllegalStateException.class, () -> transaction.execute(status -> restore(service, actor, unsupported)));
+      assertEquals(15,targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='local-kiosk'",Integer.class));
+      var valid = multipartZip("wrapped.zip", dump);
+      var result = transaction.execute(status -> restore(service,actor,valid));
       assertNotNull(result);
       assertEquals("backup-owner",result.restoredAdmin());
       assertEquals(0,targetDb.queryForObject("SELECT COUNT(*) FROM locations WHERE id='local-kiosk'",Integer.class));
       assertEquals(90,targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='backup-kiosk'",Integer.class));
-      assertEquals("Saved finance row",targetDb.queryForObject("SELECT brand FROM finance.finance_entries",String.class));
+      assertEquals(financeBrand,targetDb.queryForObject("SELECT brand FROM finance.finance_entries",String.class));
       assertEquals(7,targetDb.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker='visibility'",Integer.class));
       assertArrayEquals(new byte[]{1,2,3},targetDb.queryForObject("SELECT photo FROM field_ops.activities WHERE serial_no=7",byte[].class));
       assertEquals(0,targetDb.queryForObject("SELECT COUNT(*) FROM auth_sessions",Integer.class));
-      assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM uploaded_backup",Integer.class));
+      assertEquals(0,targetDb.queryForObject("SELECT COUNT(*) FROM uploaded_backup",Integer.class));
       assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM audit_events WHERE resource='BACKUP' AND action='IMPORT'",Integer.class));
-      assertEquals(-1,Files.mismatch(sourceImages.resolve("profile").resolve(photo+".jpg"),targetImages.resolve("profile").resolve(photo+".jpg")));
+      assertEquals(1,targetDb.queryForObject("SELECT COUNT(*) FROM promoter_photos WHERE id=?",Integer.class,photo));
       assertTrue(Files.isRegularFile(work.resolve("backups/recovery").resolve(result.safetyFilename())));
       // The safety copy is a valid ZIP containing the original target database, not the uploaded data.
       Path safety = service.safetyDownload(new Principal("backup-owner","backup-owner","SUPER_ADMIN","Backup Owner",null),result.safetyFilename());
-      UploadedBackup.validate(safety);
-      try (var zip = new ZipFile(safety.toFile()); var input = zip.getInputStream(zip.getEntry("database/locations.csv"))) {
-        String csv = new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
-        assertTrue(csv.contains("local-kiosk"));
-        assertFalse(csv.contains("backup-kiosk"));
-      }
+      String recovery = onlySql(safety);
+      assertTrue(recovery.contains("local-kiosk"));
+      assertFalse(recovery.contains("backup-kiosk"));
     }
   }
 
@@ -116,14 +169,32 @@ class UploadedBackupRestorePostgresTest {
     db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('product',?,?)",kiosk,quantity);
   }
 
-  private static OffsetDateTime saveArchive(JdbcTemplate db, Path archive) throws Exception {
-    db.update("DELETE FROM uploaded_backup");
-    db.update("INSERT INTO uploaded_backup(filename,uploaded_by,archive) VALUES(?, 'local-owner',?)",archive.getFileName().toString(),Files.readAllBytes(archive));
-    return db.queryForObject("SELECT uploaded_at FROM uploaded_backup",OffsetDateTime.class);
+  private static String onlySql(Path archive) throws Exception {
+    try (var zip = new ZipFile(archive.toFile())) {
+      assertEquals(1, zip.size());
+      var entry = zip.getEntry("database.sql");
+      assertNotNull(entry);
+      try (var input = zip.getInputStream(entry)) {
+        return new String(input.readAllBytes(), StandardCharsets.UTF_8);
+      }
+    }
   }
 
-  private static UploadedBackupRestore.Result restore(UploadedBackupRestore service, Principal actor, OffsetDateTime at) {
-    try { return service.restore(actor,at); }
+  private static MockMultipartFile multipartZip(String filename, String sql) throws Exception {
+    var bytes = new java.io.ByteArrayOutputStream();
+    try (var zip = new ZipOutputStream(bytes)) {
+      zip.putNextEntry(new ZipEntry("images/profile/photo.jpg"));
+      zip.write(new byte[]{1, 2, 3});
+      zip.putNextEntry(new ZipEntry("nested/path/database.sql"));
+      zip.write(sql.getBytes(StandardCharsets.UTF_8));
+      zip.putNextEntry(new ZipEntry("notes.txt"));
+      zip.write(new byte[]{4});
+    }
+    return new MockMultipartFile("archive", filename, "application/zip", bytes.toByteArray());
+  }
+
+  private static UploadedBackupRestore.Result restore(UploadedBackupRestore service, Principal actor, MockMultipartFile archive) {
+    try { return service.restore(actor,archive); }
     catch (Exception failure) { throw new IllegalStateException("Synthetic restore failed",failure); }
   }
 }

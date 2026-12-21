@@ -2,15 +2,16 @@ package com.kiosk.backend;
 
 import jakarta.servlet.http.Cookie;
 import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.time.OffsetDateTime;
 import java.util.HexFormat;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -23,43 +24,44 @@ class UploadedBackupControllerTest {
   private final MockMvc api = MockMvcBuilders.standaloneSetup(new UploadedBackupController(tokens,backups,restoration)).build();
   private final Principal owner = new Principal("owner","owner","SUPER_ADMIN","Owner",null);
   private final Cookie session = new Cookie(AdminSessionController.COOKIE,"session");
-  private final OffsetDateTime uploadedAt = OffsetDateTime.parse("2026-12-18T10:00:00Z");
+  private final MockMultipartFile dump = new MockMultipartFile("archive", "database.dump", "application/octet-stream", new byte[]{1});
 
-  @Test void uploadPageSeparatesSavingFromExplicitRestore() throws Exception {
+  @Test void pagePresentsOneRestoreFormWithNativeDumpSelection() throws Exception {
     when(tokens.backupDownloadUser("session")).thenReturn(owner);
-    when(backups.info()).thenReturn(new UploadedBackup.Info("example.zip",uploadedAt));
-    api.perform(get(UploadedBackupController.PATH).param("saved","true").cookie(session))
-        .andExpect(status().isOk()).andExpect(content().string(containsString("Backup ZIP saved successfully")))
-        .andExpect(content().string(containsString("Restore Backup")))
+    api.perform(get(UploadedBackupController.PATH).cookie(session))
+        .andExpect(status().isOk())
+        .andExpect(content().string(containsString("Restore database")))
         .andExpect(content().string(containsString("Type RESTORE")))
-        .andExpect(content().string(containsString("Save backup ZIP")));
+        .andExpect(content().string(containsString("accept=\".dump,.zip,.sql\"")))
+        .andExpect(content().string(containsString("type=\"submit\" disabled")))
+        .andExpect(content().string(not(containsString("Save database backup"))));
     verify(restoration,never()).restore(any(),any());
   }
 
   @Test void restoreRequiresSuperAdminCsrfAndTypedConfirmation() throws Exception {
     when(tokens.backupDownloadUser("session")).thenReturn(new Principal("admin","admin","ADMIN","Admin",null));
-    api.perform(post(UploadedBackupController.RESTORE_PATH).cookie(session).contentType("application/x-www-form-urlencoded")
-        .param("csrf",csrf()).param("confirmation","RESTORE").param("uploadedAt",uploadedAt.toString()))
+    api.perform(multipart(UploadedBackupController.RESTORE_PATH).file(dump).cookie(session)
+        .param("csrf",csrf()).param("confirmation","RESTORE"))
         .andExpect(status().isForbidden());
     when(tokens.backupDownloadUser("session")).thenReturn(owner);
-    api.perform(post(UploadedBackupController.RESTORE_PATH).cookie(session).contentType("application/x-www-form-urlencoded")
-        .param("csrf","wrong").param("confirmation","RESTORE").param("uploadedAt",uploadedAt.toString()))
+    api.perform(multipart(UploadedBackupController.RESTORE_PATH).file(dump).cookie(session)
+        .param("csrf","wrong").param("confirmation","RESTORE"))
         .andExpect(status().isForbidden());
-    api.perform(post(UploadedBackupController.RESTORE_PATH).cookie(session).contentType("application/x-www-form-urlencoded")
-        .param("csrf",csrf()).param("confirmation","yes").param("uploadedAt",uploadedAt.toString()))
+    api.perform(multipart(UploadedBackupController.RESTORE_PATH).file(dump).cookie(session)
+        .param("csrf",csrf()).param("confirmation","yes"))
         .andExpect(status().isBadRequest());
     verify(restoration,never()).restore(any(),any());
   }
 
   @Test void successfulRestoreClearsSessionAndShowsRecoveryZip() throws Exception {
     when(tokens.backupDownloadUser("session")).thenReturn(owner);
-    when(restoration.restore(owner,uploadedAt)).thenReturn(new UploadedBackupRestore.Result("example.zip","before-restore.zip","restored-owner"));
-    api.perform(post(UploadedBackupController.RESTORE_PATH).cookie(session).contentType("application/x-www-form-urlencoded")
-        .param("csrf",csrf()).param("confirmation","RESTORE").param("uploadedAt",uploadedAt.toString()))
+    when(restoration.restore(owner,dump)).thenReturn(new UploadedBackupRestore.Result("database.dump","before-restore.zip","restored-owner"));
+    api.perform(multipart(UploadedBackupController.RESTORE_PATH).file(dump).cookie(session)
+        .param("csrf",csrf()).param("confirmation","RESTORE"))
         .andExpect(status().isOk()).andExpect(content().string(containsString("Backup restored successfully")))
         .andExpect(content().string(containsString("before-restore.zip")))
         .andExpect(header().string("Set-Cookie",containsString("Max-Age=0")));
-    verify(restoration).restore(owner,uploadedAt);
+    verify(restoration).restore(owner,dump);
   }
 
   private static String csrf() throws Exception {
