@@ -16,19 +16,19 @@ final class PackSalesService {
   PackSalesService(JdbcTemplate db) { this.db = db; }
 
   private static final String HISTORY = """
-      SELECT i.sale_id,i.product_id AS "productId",i.product_name AS "productName",i.sku,i.quantity,
+      SELECT i.sale_id,i.id AS "itemId",i.product_id AS "productId",i.product_name AS "productName",i.sku,i.quantity,
              i.unit_price AS "unitPrice",i.quantity*i.unit_price AS "totalAmount",i.children_json
       FROM sale_items i
       """;
 
   List<Map<String,Object>> historyItems(String saleId) {
-    return groupItems(db.queryForList(HISTORY + " WHERE i.sale_id=?",saleId)).getOrDefault(saleId,List.of());
+    return groupItems(db.queryForList(HISTORY + " WHERE i.sale_id=? ORDER BY i.id",saleId)).getOrDefault(saleId,List.of());
   }
 
   Map<String,List<Map<String,Object>>> visibleItems(String promoterId) {
     String query = HISTORY + " JOIN sales s ON s.id=i.sale_id WHERE s.deleted_at IS NULL";
-    return groupItems(promoterId == null ? db.queryForList(query)
-        : db.queryForList(query+" AND s.promoter_id=?",promoterId));
+    return groupItems(promoterId == null ? db.queryForList(query+" ORDER BY i.id")
+        : db.queryForList(query+" AND s.promoter_id=? ORDER BY i.id",promoterId));
   }
 
   Map<String,List<Map<String,Object>>> confirmedItems(String location, LocalDateTime startUtc, LocalDateTime endUtc) {
@@ -52,7 +52,7 @@ final class PackSalesService {
 
   Map<String,Object> create(String promoterId, String key, Map<String,Object> body) {
     if (key != null) {
-      var existing = db.queryForList("SELECT transaction_id,promoter_id FROM sales WHERE idempotency_key=?", key);
+      var existing = db.queryForList("SELECT transaction_id,COALESCE(original_promoter_id,promoter_id) AS promoter_id FROM sales WHERE idempotency_key=?", key);
       if (!existing.isEmpty()) {
         if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw new ResponseStatusException(HttpStatus.CONFLICT,"Sale ID belongs to another promoter.");
         return Map.of("transactionId",existing.get(0).get("transaction_id"));
@@ -91,7 +91,7 @@ final class PackSalesService {
         UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),json(item.get("children")));
     return Map.of("transactionId",transactionId,"totalAmount",total,"status","CONFIRMED");
   }
-  private String json(Object value) {
+  String json(Object value) {
     try { return mapper.writeValueAsString(value); }
     catch (JsonProcessingException error) { throw new IllegalArgumentException("Invalid pack contents."); }
   }

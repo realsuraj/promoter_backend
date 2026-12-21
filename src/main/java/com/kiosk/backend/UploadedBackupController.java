@@ -1,13 +1,13 @@
 package com.kiosk.backend;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.ResponseCookie;
-import org.springframework.core.io.FileSystemResource;
 import org.slf4j.LoggerFactory;
 import org.springframework.web.bind.annotation.CookieValue;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -19,17 +19,14 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.util.HtmlUtils;
 
 import java.io.IOException;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.time.ZoneOffset;
-import java.time.OffsetDateTime;
+import java.security.SecureRandom;
 import java.time.Duration;
-import java.time.format.DateTimeParseException;
 import java.nio.file.Files;
 import java.sql.SQLException;
-import java.time.format.DateTimeFormatter;
+import java.util.Base64;
 import java.util.HexFormat;
 
 @RestController
@@ -38,7 +35,7 @@ final class UploadedBackupController {
   static final String DOWNLOAD_PATH = PATH + "/download";
   static final String RESTORE_PATH = PATH + "/restore";
   static final String SAFETY_DOWNLOAD_PATH = PATH + "/recovery-download";
-  private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm 'UTC'");
+  private static final SecureRandom RANDOM = new SecureRandom();
 
   private final TokenService tokens;
   private final UploadedBackup backup;
@@ -52,43 +49,25 @@ final class UploadedBackupController {
 
   @GetMapping(value = PATH, produces = MediaType.TEXT_HTML_VALUE)
   ResponseEntity<String> page(HttpServletRequest request,
-      @CookieValue(name = AdminSessionController.COOKIE, required = false) String session,
-      @RequestParam(defaultValue = "false") boolean saved) {
+      @CookieValue(name = AdminSessionController.COOKIE, required = false) String session) {
     authorize(request, session);
-    return page(session, HttpStatus.OK, null, saved);
+    return page(session, HttpStatus.OK, null);
   }
 
-  @PostMapping(value = PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
-  ResponseEntity<String> update(HttpServletRequest request,
-      @CookieValue(name = AdminSessionController.COOKIE, required = false) String session,
-      @RequestParam String csrf, @RequestParam MultipartFile archive) throws IOException {
-    var actor = authorize(request, session);
-    if (!MessageDigest.isEqual(csrf(session).getBytes(StandardCharsets.UTF_8), csrf.getBytes(StandardCharsets.UTF_8))) {
-      return page(session, HttpStatus.FORBIDDEN, "The form expired. Select the backup ZIP and try again.");
-    }
-    try {
-      backup.update(actor, archive);
-    } catch (ResponseStatusException failure) {
-      return page(session, HttpStatus.valueOf(failure.getStatusCode().value()), failure.getReason());
-    }
-    return ResponseEntity.status(HttpStatus.SEE_OTHER).location(URI.create(PATH + "?saved=true"))
-        .header(HttpHeaders.CACHE_CONTROL, "no-store").build();
-  }
-
-  @PostMapping(value = RESTORE_PATH, consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE)
+  @PostMapping(value = RESTORE_PATH, consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
   ResponseEntity<String> restore(HttpServletRequest request,
       @CookieValue(name = AdminSessionController.COOKIE, required = false) String session,
-      @RequestParam String csrf, @RequestParam String confirmation, @RequestParam String uploadedAt) {
-    var actor = authorize(request, session);
+      @RequestParam String csrf, @RequestParam String confirmation, @RequestParam MultipartFile archive) {
+    authorize(request, session);
     if (!MessageDigest.isEqual(csrf(session).getBytes(StandardCharsets.UTF_8), csrf.getBytes(StandardCharsets.UTF_8)))
       return page(session,HttpStatus.FORBIDDEN,"The form expired. Reload before restoring.");
     if (!"RESTORE".equals(confirmation))
       return page(session,HttpStatus.BAD_REQUEST,"Type RESTORE to confirm the database replacement.");
-    OffsetDateTime selected;
-    try { selected = OffsetDateTime.parse(uploadedAt); }
-    catch (DateTimeParseException invalid) { return page(session,HttpStatus.BAD_REQUEST,"Reload the saved backup information."); }
+    boolean acquired = false;
     try {
-      var result = restoration.restore(actor,selected);
+      acquired = BackupRestoreGate.tryRestore();
+      if (!acquired) return page(session, HttpStatus.SERVICE_UNAVAILABLE, "Database maintenance is in progress. Try again shortly.");
+      var result = restoration.restore(authorize(request, session), archive);
       var expired = ResponseCookie.from(AdminSessionController.COOKIE, "").httpOnly(true).secure(request.isSecure())
           .sameSite("Strict").path(AdminSessionController.COOKIE_PATH).maxAge(Duration.ZERO).build();
       return html(HttpStatus.OK).header(HttpHeaders.SET_COOKIE,expired.toString()).body("""
@@ -104,24 +83,36 @@ final class UploadedBackupController {
     } catch (IOException | SQLException | InterruptedException | RuntimeException failure) {
       if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
       LoggerFactory.getLogger(UploadedBackupController.class).error("Backup restore did not complete: {}",failure.getClass().getSimpleName());
-      return page(session,HttpStatus.INTERNAL_SERVER_ERROR,"Restore could not be completed. Review the saved backup and recovery ZIP before retrying.");
+      return page(session,HttpStatus.INTERNAL_SERVER_ERROR,"Restore could not be completed. The current database was preserved.");
+    } finally {
+      if (acquired) BackupRestoreGate.finishRestore();
     }
   }
 
   @GetMapping(SAFETY_DOWNLOAD_PATH)
-  ResponseEntity<FileSystemResource> downloadSafetyBackup(HttpServletRequest request,
+  void downloadSafetyBackup(HttpServletRequest request, HttpServletResponse response,
       @CookieValue(name = AdminSessionController.COOKIE, required = false) String session,
       @RequestParam String filename) throws IOException {
     var path = restoration.safetyDownload(authorize(request,session),filename);
-    return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/zip"))
-        .header(HttpHeaders.CACHE_CONTROL,"no-store").header("X-Content-Type-Options","nosniff")
-        .header(HttpHeaders.CONTENT_DISPOSITION,ContentDisposition.attachment().filename(filename,StandardCharsets.UTF_8).build().toString())
-        .contentLength(Files.size(path)).body(new FileSystemResource(path));
+    var normalized = filename.startsWith(UploadedBackupRestore.SQL_SAFETY_PREFIX)
+        ? null : Files.createTempFile("udi-recovery-database-", ".zip");
+    try {
+      if (normalized != null) DatabaseBackupZip.copyDatabase(path, normalized);
+      var download = normalized == null ? path : normalized;
+      response.setContentType("application/zip");
+      response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+      response.setHeader("X-Content-Type-Options", "nosniff");
+      response.setHeader(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(filename).build().toString());
+      response.setContentLengthLong(Files.size(download));
+      Files.copy(download, response.getOutputStream());
+    } finally {
+      if (normalized != null) Files.deleteIfExists(normalized);
+    }
   }
 
   @GetMapping(DOWNLOAD_PATH)
   ResponseEntity<byte[]> download(HttpServletRequest request,
-      @CookieValue(name = AdminSessionController.COOKIE, required = false) String session) {
+      @CookieValue(name = AdminSessionController.COOKIE, required = false) String session) throws IOException {
     var archive = backup.download(authorize(request, session));
     return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/zip"))
         .header(HttpHeaders.CACHE_CONTROL, "no-store")
@@ -143,67 +134,97 @@ final class UploadedBackupController {
   }
 
   private ResponseEntity<String> page(String session, HttpStatus status, String error) {
-    return page(session,status,error,false);
-  }
-
-  private ResponseEntity<String> page(String session, HttpStatus status, String error, boolean uploaded) {
-    var info = backup.info();
-    String saved = info == null ? "<p>No backup has been uploaded.</p>" : """
-        <p>Saved backup: <a href="%s">%s</a><br>Uploaded %s</p>
-        """.formatted(DOWNLOAD_PATH, HtmlUtils.htmlEscape(info.filename()), TIME.format(info.uploadedAt().withOffsetSameInstant(ZoneOffset.UTC)));
-    String notice = error == null ? (uploaded ? "<p role=\"status\">Backup ZIP saved successfully. Use Restore Backup below to load its data.</p>" : "")
-        : "<p role=\"alert\">" + HtmlUtils.htmlEscape(error) + "</p>";
+    byte[] nonceBytes = new byte[18];
+    RANDOM.nextBytes(nonceBytes);
+    String nonce = Base64.getEncoder().encodeToString(nonceBytes);
+    String notice = error == null ? "" : "<p role=\"alert\">" + HtmlUtils.htmlEscape(error) + "</p>";
     String latest = restoration.latestSafetyBackup();
-    String safety = latest == null ? "" : "<p>Pre-restore recovery copy: <a href=\"" + SAFETY_DOWNLOAD_PATH + "?filename=" + HtmlUtils.htmlEscape(latest) + "\">" + HtmlUtils.htmlEscape(latest) + "</a></p>";
-    String restoreForm = info == null ? "" : """
-        <section class="restore"><h2>Restore Backup</h2>
-        <p>Restore the saved ZIP into this server's database. This replaces the current records with the backup's records, including users and their passwords. Existing sessions will end. A recovery ZIP of the current database and photos is created first.</p>
-        <form action="%s" method="post">
-          <input type="hidden" name="csrf" value="%s">
-          <input type="hidden" name="uploadedAt" value="%s">
-          <label for="confirmation">Type RESTORE to confirm replacement of the current database</label>
-          <input id="confirmation" name="confirmation" pattern="RESTORE" autocomplete="off" required>
-          <button class="danger" type="submit">Restore backup</button>
-        </form></section>
-        """.formatted(RESTORE_PATH,csrf(session),HtmlUtils.htmlEscape(info.uploadedAt().toString()));
-    return html(status).body("""
+    String safety = latest == null ? "" : "<p><a href=\"" + SAFETY_DOWNLOAD_PATH + "?filename=" + HtmlUtils.htmlEscape(latest) + "\">Download the latest pre-restore database ZIP</a></p>";
+    return html(status, nonce).body("""
             <!doctype html>
             <html lang="en">
               <meta charset="utf-8">
               <meta name="viewport" content="width=device-width, initial-scale=1">
-              <title>Backup recovery</title>
+              <title>Restore database</title>
               <style>
-                :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-                body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; }
-                form { display: grid; gap: .75rem; justify-items: start; margin: 1.5rem 0; }
+                :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; --border: #78839566; --muted: #505c6c; --accent: #2459a8; }
+                @media (prefers-color-scheme: dark) { :root { --muted: #b5c2d2; --accent: #a5c7ff; } }
+                * { box-sizing: border-box; }
+                body { max-width: 44rem; margin: clamp(1.25rem, 6vw, 3.5rem) auto; padding: 0 1rem; }
+                h1 { margin: 1rem 0 .75rem; font-size: clamp(1.8rem, 5vw, 2.5rem); letter-spacing: -.035em; }
+                section { border: 1px solid var(--border); border-radius: .85rem; margin: 1rem 0; padding: clamp(1rem, 4vw, 1.5rem); }
+                p { margin: .5rem 0 1rem; }
+                a { color: var(--accent); text-underline-offset: .2em; overflow-wrap: anywhere; }
+                small { color: var(--muted); }
+                form { display: grid; gap: .8rem; justify-items: start; }
+                label { font-weight: 600; }
                 input, button { font: inherit; max-width: 100%%; }
-                button { background: #1c3831; color: white; border: 0; border-radius: .65rem; padding: .6rem 1rem; cursor: pointer; }
-                .restore { border-top: 1px solid #888; padding-top: 1rem; margin-top: 2rem; }
-                .danger { background: #9b2929; }
+                input { border: 1px solid var(--border); border-radius: .45rem; padding: .5rem; }
+                button { background: #a52b35; color: white; border: 0; border-radius: .5rem; padding: .6rem 1rem; cursor: pointer; font-weight: 600; }
+                button:disabled { opacity: .55; cursor: default; }
+                [role="status"], [role="alert"] { padding: .65rem .85rem; border: 1px solid var(--border); border-radius: .5rem; }
               </style>
               <main>
-                <a href="/#backup">Back to Backup</a>
-                <h1>Backup recovery</h1>
-                <p>Save a ZIP of up to 20 MB from Create full backup. Uploading stores the recovery ZIP. The Restore Backup action replaces database records.</p>
+                <a href="/#backup">Back to backup</a>
+                <h1>Restore database</h1>
                 %s
-                %s
-                <form action="%s" method="post" enctype="multipart/form-data">
-                  <input type="hidden" name="csrf" value="%s">
-                  <label for="archive">Backup ZIP</label>
-                  <input type="file" name="archive" id="archive" accept=".zip,application/zip" required>
-                  <button type="submit">Save backup ZIP</button>
-                </form>
-                %s
+                <section>
+                  <p>Restoring replaces database records and ends all sessions. A recovery backup is created first.</p>
+                  <form id="restore-form" action="%s" method="post" enctype="multipart/form-data">
+                    <input type="hidden" name="csrf" value="%s">
+                    <label for="archive">Database backup file</label>
+                    <input type="file" name="archive" id="archive" accept=".dump,.zip,.sql" aria-describedby="formats" required>
+                    <small id="formats">PostgreSQL .dump, UDI .zip or UDI .sql up to %d MB</small>
+                    <label for="confirmation">Type RESTORE to confirm</label>
+                    <input id="confirmation" name="confirmation" pattern="RESTORE" autocomplete="off" spellcheck="false" required>
+                    <button id="start-restore" type="submit" disabled>Start restore</button>
+                    <span id="restore-status" role="status"></span>
+                    <noscript>Enable JavaScript to start a restore from this page.</noscript>
+                  </form>
+                </section>
                 %s
               </main>
+              <script nonce="%s">
+                const form = document.querySelector('#restore-form');
+                const file = form.elements.archive;
+                const confirmation = form.elements.confirmation;
+                const button = document.querySelector('#start-restore');
+                let restoring = false;
+                function update() {
+                  button.disabled = restoring || file.files.length !== 1 || confirmation.value !== 'RESTORE';
+                }
+                file.addEventListener('change', update);
+                confirmation.addEventListener('input', update);
+                form.addEventListener('submit', event => {
+                  update();
+                  if (button.disabled) {
+                    event.preventDefault();
+                    return;
+                  }
+                  restoring = true;
+                  update();
+                  document.querySelector('#restore-status').textContent = 'Restoring database…';
+                });
+                window.addEventListener('pageshow', () => {
+                  restoring = false;
+                  document.querySelector('#restore-status').textContent = '';
+                  update();
+                });
+                update();
+              </script>
             </html>
-            """.formatted(saved, notice, PATH, csrf(session),safety,restoreForm));
+            """.formatted(notice, RESTORE_PATH, csrf(session), UploadedBackup.MAX_UPLOAD_MB, safety, nonce));
   }
 
   private static ResponseEntity.BodyBuilder html(HttpStatus status) {
+    return html(status, null);
+  }
+
+  private static ResponseEntity.BodyBuilder html(HttpStatus status, String nonce) {
+    String script = nonce == null ? "" : " script-src 'nonce-" + nonce + "';";
     return ResponseEntity.status(status).contentType(new MediaType("text", "html", StandardCharsets.UTF_8))
         .header(HttpHeaders.CACHE_CONTROL,"no-store").header("X-Content-Type-Options","nosniff")
-        .header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+        .header("Content-Security-Policy","default-src 'none';" + script + " style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
   }
 
   private static String csrf(String session) {

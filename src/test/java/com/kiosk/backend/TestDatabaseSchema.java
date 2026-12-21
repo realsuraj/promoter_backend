@@ -52,6 +52,9 @@ final class TestDatabaseSchema {
         .replaceAll("CREATE UNIQUE INDEX (locations|app_users|product_categories)_(name|login)_idx",
             "ALTER TABLE $1 ADD COLUMN normalized_key VARCHAR(160) GENERATED ALWAYS AS (LOWER($2));\nCREATE UNIQUE INDEX $1_$2_idx");
     new ResourceDatabasePopulator(new ByteArrayResource(schema.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String saleEdits = new ClassPathResource("db/migration/V44__sale_edits.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("operations.sales", "sales");
+    new ResourceDatabasePopulator(new ByteArrayResource(saleEdits.getBytes(StandardCharsets.UTF_8))).execute(source);
     String photos = new ClassPathResource("db/migration/V20__promoter_photos.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("CHECK (kind IN", "CONSTRAINT promoter_photos_kind_check CHECK (kind IN");
     new ResourceDatabasePopulator(new ByteArrayResource(photos.getBytes(StandardCharsets.UTF_8)),

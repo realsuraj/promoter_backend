@@ -84,13 +84,18 @@ class SalesImportService {
       String serverId = row.get("server_transaction_id");
       if (serverId != null) required(serverId, "server transaction ID", 80);
       String priorImport = existingId("SELECT sale_id FROM imported_sales WHERE owner_id=? AND source_sale_id=?", grant.promoterId(), key);
-      var existing = database.queryForList("SELECT id,promoter_id FROM sales WHERE id=? OR idempotency_key=? OR transaction_id=? FOR UPDATE", priorImport, key, serverId);
+      var existing = database.queryForList("""
+          SELECT id,COALESCE(original_promoter_id,promoter_id) AS promoter_id,idempotency_key,edit_version
+          FROM sales WHERE id=? OR idempotency_key=? OR transaction_id=? FOR UPDATE
+          """, priorImport, key, serverId);
       if (existing.size() > 1) throw invalid("Sale identifiers conflict with existing sales.");
       if (!existing.isEmpty()) {
         var match = existing.get(0);
         if (!grant.promoterId().equals(match.get("promoter_id"))) throw invalid("Sale belongs to a different candidate.");
         String matchedId = match.get("id").toString();
-        verifyItems(matchedId, items);
+        boolean knownEditedSale = ((Number)match.get("edit_version")).longValue() > 0
+            && (matchedId.equals(priorImport) || key.equals(match.get("idempotency_key")));
+        if (!knownEditedSale) verifyItems(matchedId, items);
         if (priorImport == null) database.update("INSERT INTO imported_sales(owner_id,source_sale_id,sale_id) VALUES(?,?,?)", grant.promoterId(), key, matchedId);
         salesSkipped++;
         continue;

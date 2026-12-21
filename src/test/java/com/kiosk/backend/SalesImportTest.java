@@ -139,6 +139,7 @@ class SalesImportTest {
 
     var sale = controller.sales(request).get(0);
     assertEquals("Other Kiosk", sale.get("location"));
+    assertEquals("Kiosk", sale.get("saleLocation"));
     assertEquals("location", sale.get("locationId"));
 
     database.update("UPDATE sales SET location_id=NULL");

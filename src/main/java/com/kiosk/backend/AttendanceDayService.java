@@ -263,8 +263,12 @@ final class AttendanceDayService {
     result.put("shiftStart",start.toString());result.put("shiftEnd",end.toString());
     result.put("status",daily);result.put("dailyStatus",daily);result.put("presenceStatus",currentStatus);
     result.put("expectedMinutes",expected);result.put("scheduledMinutes",scheduled);result.put("recordedMinutes",recorded);
-    var work=workTime(samples,reports);
+    var punches=punchWindows(samples,reports);
+    var work=workTime(samples,punches);
+    var kiosk=kioskTime(samples,punches,cadence,profile,now);
     result.put("workMinutes",work.minutes());
+    result.put("kioskInSeconds",kiosk.inside().toSeconds());
+    result.put("kioskOutSeconds",kiosk.outside().toSeconds());
     result.put("firstPunchInAt",work.firstPunch()==null ? null : work.firstPunch().toString());
     result.put("punchInPhotoUrls",reports.stream().flatMap(r -> ((List<?>)r.get("photo_urls")).stream()).toList());
     result.put("punchInPhotoUrl",reports.stream().map(r -> r.get("punch_in_photo_url"))
@@ -338,7 +342,14 @@ final class AttendanceDayService {
 
   private record WorkTime(Instant firstPunch,Long minutes) {}
 
-  private WorkTime workTime(List<Map<String,Object>> samples,List<Map<String,Object>> reports) {
+  private record PunchWindows(TreeMap<Instant,Instant> sessions,Map<Object,Instant> sampleStarts) {
+    Instant startFor(Map<String,Object> sample,Instant captured) {
+      Instant start=sampleStarts.get(sample.get("event_id"));
+      return start==null ? sessions.floorKey(captured) : start;
+    }
+  }
+
+  private PunchWindows punchWindows(List<Map<String,Object>> samples,List<Map<String,Object>> reports) {
     var sessions=new TreeMap<Instant,Instant>();
     for(var report:reports) {
       Instant in=instant(report.get("checked_in_at"));
@@ -356,12 +367,16 @@ final class AttendanceDayService {
       sampleStarts.put(sample.get("event_id"),in);
       sessions.putIfAbsent(in,in.plus(PUNCH_LIMIT));
     }
+    return new PunchWindows(sessions,sampleStarts);
+  }
+
+  private WorkTime workTime(List<Map<String,Object>> samples,PunchWindows punches) {
+    var sessions=punches.sessions();
     if(sessions.isEmpty()) return new WorkTime(null,null);
     var lastFixByPunch=new TreeMap<Instant,Instant>();
     for(var sample:samples) {
       Instant at=instant(sample.get("captured_at"));
-      Instant in=sampleStarts.get(sample.get("event_id"));
-      if(in==null) in=sessions.floorKey(at);
+      Instant in=punches.startFor(sample,at);
       if(in==null || at.isBefore(in) || at.isAfter(sessions.get(in))) continue;
       lastFixByPunch.merge(in,at,AttendanceDayService::max);
     }
@@ -377,6 +392,34 @@ final class AttendanceDayService {
       }
     }
     return new WorkTime(sessions.firstKey(),elapsed.toMinutes());
+  }
+
+  private record KioskTime(Duration inside,Duration outside) {}
+
+  private KioskTime kioskTime(List<Map<String,Object>> samples,PunchWindows punches,Cadence cadence,
+      Map<String,Object> profile,Instant now) {
+    Duration inside=Duration.ZERO,outside=Duration.ZERO;
+    for(int index=0;index<samples.size();index++) {
+      var sample=samples.get(index);
+      Instant at=instant(sample.get("captured_at"));
+      if(!at.isBefore(now)) break;
+      // Historical imports may receive attendance credit without a GPS geofence result.
+      String status=Objects.toString(sample.get("status"),"");
+      if(!("WITHIN_GEOFENCE".equals(status) || "OUTSIDE_GEOFENCE".equals(status))
+          || Boolean.TRUE.equals(sample.get("mock_location"))
+          || !Objects.equals(profile.get("location_id"),sample.get("location_id"))) continue;
+      Instant start=punches.startFor(sample,at);
+      if(start==null || at.isBefore(start)) continue;
+      Instant end=min(now,min(punches.sessions().get(start),at.plus(Duration.ofMinutes(cadence.minutesAt(at)))));
+      Instant nextPunch=punches.sessions().higherKey(start);
+      if(nextPunch!=null) end=min(end,nextPunch);
+      if(index+1<samples.size()) end=min(end,instant(samples.get(index+1).get("captured_at")));
+      if(!at.isBefore(end)) continue;
+      Duration covered=Duration.between(at,end);
+      if("WITHIN_GEOFENCE".equals(status)) inside=inside.plus(covered);
+      else outside=outside.plus(covered);
+    }
+    return new KioskTime(inside,outside);
   }
 
   private long reportedMinutes(List<Map<String,Object>> reports,Instant start,Instant end,Instant now) {

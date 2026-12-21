@@ -118,14 +118,14 @@ class InventoryReconciliationController {
     }, locationId,partial ? started : start,end);
     var catalog = new LinkedHashMap<String,Map<String,Object>>();
     db.queryForList("""
-        SELECT id,name,sku FROM products p WHERE p.available_at_all_locations OR EXISTS (
+        SELECT id,name,sku,product_role FROM products p WHERE p.available_at_all_locations OR EXISTS (
           SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=?)
         ORDER BY name,id
         """,locationId).forEach(product -> catalog.put(product.get("id").toString(),product));
     var ids = new LinkedHashSet<>(catalog.keySet());
     ids.addAll(opening.keySet()); ids.addAll(closing.keySet()); ids.addAll(movements.keySet());
     // Include historical products that are no longer available at the selected kiosk.
-    for (var product : db.queryForList("SELECT id,name,sku FROM products")) {
+    for (var product : db.queryForList("SELECT id,name,sku,product_role FROM products")) {
       String id = product.get("id").toString();
       if (ids.contains(id)) catalog.putIfAbsent(id, product);
     }
@@ -142,7 +142,9 @@ class InventoryReconciliationController {
           adjustments,expected,count,actual,actual-expected-count,countEvents.getOrDefault(id,0L),countVariances.getOrDefault(id,0L),tallies.get(id),
           closing.containsKey(id) || opening.containsKey(id) || movements.containsKey(id)));
     }
-    rows.sort(Comparator.comparing(Row::name).thenComparing(Row::productId));
+    rows.sort(Comparator.<Row,Boolean>comparing(row -> !"CHILD".equals(
+        catalog.getOrDefault(row.productId(),Map.of()).get("product_role")))
+        .thenComparing(Row::name).thenComparing(Row::productId));
     return new Report(singleDate,from,to,started,true,partial,rows,earlier);
   }
 
@@ -157,7 +159,8 @@ class InventoryReconciliationController {
       if (item.get("children") instanceof List<?> children)
         for (var child : children) if (child instanceof Map<?,?> piece) addSale(totals,piece,true);
     }
-    return totals.values().stream().sorted(Comparator.comparing(EarlierSale::name)).toList();
+    return totals.values().stream().sorted(Comparator.<EarlierSale,Boolean>comparing(row -> row.pieces() == 0)
+        .thenComparing(EarlierSale::name)).toList();
   }
 
   private static void addSale(Map<String,EarlierSale> totals, Map<?,?> item, boolean child) {

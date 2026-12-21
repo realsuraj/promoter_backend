@@ -2,60 +2,33 @@ package com.kiosk.backend;
 
 import org.flywaydb.core.Flyway;
 import org.postgresql.PGConnection;
+import org.postgresql.copy.CopyManager;
 
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.LinkOption;
-import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.Map;
 import java.util.Properties;
-import java.util.Set;
 import java.util.zip.ZipFile;
 
 final class BackupRestore {
-  private static final String MANIFEST = "database/backup.properties";
-
   private BackupRestore() {}
 
   static void run(String[] args) throws IOException, SQLException {
-    if (args.length != 3) {
-      throw new IllegalArgumentException("Usage: java -jar kiosk-backend.jar restore-backup BACKUP.zip NEW_IMAGES_DIR");
-    }
-    var images = Path.of(args[2]).toAbsolutePath().normalize();
-    if (Files.exists(images, LinkOption.NOFOLLOW_LINKS)) {
-      throw new IOException("Choose a photo directory that does not exist.");
+    if (args.length != 2) {
+      throw new IllegalArgumentException("Usage: java -jar kiosk-backend.jar restore-backup BACKUP.zip");
     }
     String url = requiredEnv("DATABASE_URL");
     String user = requiredEnv("DATABASE_USER");
     String password = requiredEnv("DATABASE_PASSWORD");
 
     try (var zip = new ZipFile(args[1])) {
-      var entries = new HashSet<String>();
-      for (var entry : zip.stream().toList()) {
-        String name = entry.getName();
-        if (!entries.add(name) || (!MANIFEST.equals(name) && !name.matches("database/[a-z_][a-z0-9_]*\\.csv")
-            && !BackupDatabase.PHOTO.matcher(name).matches())) {
-          throw new IOException("Unexpected or duplicate backup entry: " + name);
-        }
-      }
-      var manifest = new Properties();
-      var manifestEntry = zip.getEntry(MANIFEST);
-      if (manifestEntry == null) throw new IOException("Select a ZIP created by the Java backup exporter.");
-      try (var input = zip.getInputStream(manifestEntry)) {
-        manifest.load(input);
-      }
-      String schema = manifest.getProperty("schema", "");
-      String version = manifest.getProperty("version", "");
-      if (!"kiosk-csv-1".equals(manifest.getProperty("format")) || !schema.matches("[a-z_][a-z0-9_]{0,62}")
-          || !version.matches("[0-9]+(?:\\.[0-9]+)*")) {
-        throw new IOException("Invalid backup format, schema, or migration version.");
-      }
+      var backup = DatabaseBackupZip.inspect(zip);
+      if (backup.nativeDump() != null) throw new IOException("Use pg_restore in an empty recovery database for native PostgreSQL dumps.");
+      String schema = backup.metadata().getProperty("schema");
+      String version = backup.metadata().getProperty("version");
 
       try (var connection = DriverManager.getConnection(url, user, password)) {
         try (var lock = connection.createStatement(); var acquired = lock.executeQuery(
@@ -68,20 +41,7 @@ final class BackupRestore {
             .target(version).load().migrate();
         connection.setAutoCommit(false);
         try {
-          restoreTables(connection, zip, entries, manifest, schema, version);
-          if (images.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            Files.createDirectory(images, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")));
-          } else {
-            Files.createDirectory(images);
-          }
-          for (String name : entries) {
-            if (!BackupDatabase.PHOTO.matcher(name).matches()) continue;
-            var target = images.resolve(name.substring("images/".length()));
-            Files.createDirectories(target.getParent());
-            try (var input = zip.getInputStream(zip.getEntry(name))) {
-              Files.copy(input, target);
-            }
-          }
+          restoreTables(connection, zip, backup, schema, version);
           connection.commit();
         } catch (IOException | SQLException | RuntimeException failure) {
           connection.rollback();
@@ -89,7 +49,7 @@ final class BackupRestore {
         }
       }
     }
-    System.out.println("Kiosk tables and promoter photos restored. Photos: " + images);
+    System.out.println("Kiosk database restored.");
   }
 
   private static void requireEmptyDatabase(Connection connection) throws SQLException {
@@ -104,24 +64,49 @@ final class BackupRestore {
     }
   }
 
-  static Map<String, String> validateTables(Connection connection, Set<String> entries, String schema, String version)
+  private static Map<String, String> validateTables(Connection connection, DatabaseBackupZip backup, String schema, String version)
       throws SQLException, IOException {
     if (!version.equals(BackupDatabase.version(connection, schema))) {
       throw new IOException("The backup migration version is unavailable in this backend build.");
     }
     var tables = BackupDatabase.tables(connection, schema);
-    var expected = new HashSet<String>();
-    for (String table : tables.keySet()) expected.add("database/" + table + ".csv");
-    var actual = new HashSet<>(entries);
-    actual.removeIf(name -> !name.startsWith("database/") || MANIFEST.equals(name));
-    if (!actual.equals(expected)) throw new IOException("Backup tables do not match the migrated schema.");
+    if (backup.sql() == null && (backup.legacy().size() != tables.size() + 1
+        || tables.keySet().stream().anyMatch(table -> backup.table(table) == null))) {
+      throw new IOException("Backup tables do not match the migrated schema.");
+    }
     return tables;
   }
 
-  static void restoreTables(Connection connection, ZipFile zip, Set<String> entries,
-                            Properties manifest, String schema, String version) throws SQLException, IOException {
-    var tables = validateTables(connection, entries, schema, version);
+  static void restoreTables(Connection connection, ZipFile zip, DatabaseBackupZip backup,
+                            String schema, String version) throws SQLException, IOException {
+    var tables = validateTables(connection, backup, schema, version);
+    var sequences = BackupDatabase.sequences(connection, schema);
+    var metadata = backup.metadata();
+    restoreTables(connection, tables, sequences, metadata, copy -> {
+      if (backup.sql() != null) {
+        try (var reader = DatabaseBackupZip.sqlReader(zip, backup.sql())) {
+          SqlDatabaseBackup.readHeader(reader);
+          SqlDatabaseBackup.readData(reader, metadata, tables, sequences, schema, copy);
+        }
+      } else {
+        for (var table : tables.entrySet()) {
+          try (var csv = DatabaseBackupZip.entryStream(zip, backup.table(table.getKey()))) {
+            copy.copyIn("COPY " + table.getValue()
+                + " FROM STDIN WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", csv);
+          }
+        }
+      }
+    });
+  }
 
+  @FunctionalInterface
+  interface LoadTables {
+    void copy(CopyManager copy) throws IOException, SQLException;
+  }
+
+  static void restoreTables(Connection connection, Map<String, String> tables,
+                            Map<String, BackupDatabase.Sequence> sequences, Properties metadata, LoadTables loader)
+      throws SQLException, IOException {
     // Copy all tables in one transaction and validate their foreign keys before committing.
     var foreignKeys = new ArrayList<String>();
     try (var query = connection.prepareStatement("""
@@ -146,18 +131,18 @@ final class BackupRestore {
       if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " DISABLE TRIGGER kiosk_stock_history_trigger");
       String historyTable = tables.containsKey("kiosk_daily_stock") ? tables.get("kiosk_stock_history") : null;
       if (historyTable != null) statement.execute("ALTER TABLE " + historyTable + " DISABLE TRIGGER kiosk_daily_stock_trigger");
-      for (var table : tables.entrySet()) {
-        try (var csv = zip.getInputStream(zip.getEntry("database/" + table.getKey() + ".csv"))) {
-          copy.copyIn("COPY " + table.getValue()
-              + " FROM STDIN WITH (FORMAT CSV, HEADER TRUE, ENCODING 'UTF8')", csv);
-        }
-      }
+      loader.copy(copy);
       statement.execute("SET CONSTRAINTS ALL IMMEDIATE");
       if (stockTable != null) statement.execute("ALTER TABLE " + stockTable + " ENABLE TRIGGER kiosk_stock_history_trigger");
       if (historyTable != null) statement.execute("ALTER TABLE " + historyTable + " ENABLE TRIGGER kiosk_daily_stock_trigger");
       for (String key : foreignKeys) statement.execute(key + " NOT DEFERRABLE");
-      for (var sequence : BackupDatabase.sequences(connection, schema).entrySet()) {
-        long next = Long.parseLong(manifest.getProperty("sequence." + sequence.getKey()));
+      for (var sequence : sequences.entrySet()) {
+        long next;
+        try {
+          next = Long.parseLong(metadata.getProperty("sequence." + sequence.getKey()));
+        } catch (NumberFormatException invalid) {
+          throw new IOException("Missing or invalid backup sequence value.", invalid);
+        }
         statement.execute("ALTER SEQUENCE " + sequence.getValue().qualifiedName() + " RESTART WITH " + next);
       }
     }

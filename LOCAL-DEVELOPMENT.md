@@ -25,6 +25,6 @@ npm run dev
 
 Open the URL Vite prints, usually `http://127.0.0.1:5173`. The Java API listens at `http://127.0.0.1:8080` by default. Vite proxies `/api/v1` to the API port from the same env file.
 
-For an Android emulator, run `flutter run` from `promoter-mobile`. The dev app uses `http://10.0.2.2:8080/api/v1` by default. For a USB-connected Android device, run `adb reverse tcp:8080 tcp:8080` and start Flutter with `--dart-define=API_BASE_URL=http://127.0.0.1:8080/api/v1`.
+For a connected Android phone or emulator, run `adb reverse tcp:8080 tcp:8080`, then run `flutter run` from `promoter-mobile`. The dev app uses `http://127.0.0.1:8080/api/v1` by default. Repeat the reverse command after reconnecting the device.
 
 The opt-in PostgreSQL tests for finance and backup restore create disposable databases on a local PostgreSQL instance. Set `KIOSK_RESTORE_TEST_JDBC_URL` to a local database URL without query parameters and set `KIOSK_RESTORE_TEST_DB_USER` and `KIOSK_RESTORE_TEST_DB_PASSWORD` for a role with `CREATEDB`. Run `mvn -Dkiosk.finance.postgres.test=true test` from `java-backend`.

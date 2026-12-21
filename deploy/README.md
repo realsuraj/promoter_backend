@@ -23,7 +23,7 @@ UDI_BACKUP_DIR=/srv/udi/backups
 # UDI_ADMIN_PASSWORD=
 ```
 
-The release takes a schema backup before Spring Boot starts Flyway. The worker takes a backup in each eight-hour UTC window and keeps at most three SQL dumps from the preceding 24 hours, including release backups. The dumps are under `/srv/udi/backups`. Promoter photos are under `/srv/udi/images`. Super admins can use **Administration → Backup → Create full backup** to download a ZIP containing database records and photos. The download expires after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
+The release takes a schema backup before Spring Boot starts Flyway. The worker takes a backup in each eight-hour UTC window and keeps at most three PostgreSQL dumps from the preceding 24 hours, including release backups. The dumps are under `/srv/udi/backups`. Super admins can use **Administration → Backup → Create database backup** to download a PostgreSQL `.dump` file. The download expires after one hour. Keep the signing key and deployment configuration in a private server backup. The image digest and Compose files are stored under `releases/` on the server, and `current-release` records the last healthy release. Before returning to an older digest, confirm that its Flyway migrations and application are compatible with the current schema.
 
 Bring the backend up before the first website release. The website at `https://udiadmin.udiservice.com` reaches it as `udi-backend:8080` on the shared Docker network. The [backend Nginx virtual host](host-nginx.conf) routes `https://backenduidadmin.udiservice.com` to `127.0.0.1:18444`. The public API base URL is `https://backenduidadmin.udiservice.com/api/v1`. Keep the old `backend.resolvepro.in` virtual host active while installed mobile versions still use it.
 
@@ -44,18 +44,18 @@ UDI_SMTP_IMPLICIT_TLS=false
 
 Super admins choose the recipients and enable daily, weekly, or monthly sales reports and stock alerts. The backend checks every 15 minutes and sends the latest completed sales period for each enabled frequency when it is due and has yet to be delivered. Reports become due at 8:00 a.m. IST each day, each Monday, or on the first of the month. A stock rule applies at every location where the product is available. It can track kiosk stock, back-office stock, or their combined total. The alert fires at or below the minimum and rearms after stock recovers above it.
 
-## Restore a full backup
+## Restore a database backup
 
-Download the ZIP from **Administration → Backup**. The Java exporter writes one CSV per application table under `database/`, along with migration and sequence metadata. Promoter photos are stored under `images/`. In production, the export covers `udi_management`, `operations`, `finance` and `field_ops`. The server signing key and deployment configuration are backed up separately.
+Download the `.dump` from **Administration → Backup**. The PostgreSQL custom-format archive includes the application schemas, records, sequences, and Flyway history. In production, it covers `udi_management`, `operations`, `finance` and `field_ops`. Photos stored on disk are managed separately under `/srv/udi/images`.
 
-For an in-place restore, sign in as Super Admin and open **Backup > Save or restore backup**. Upload the full ZIP, then review the saved filename and select **Restore Backup** only after typing RESTORE. The archive must have the same Flyway version and tables as the target server. The server creates a pre-restore recovery ZIP before replacing records, verifies referenced photos, and clears all sessions after a successful restore. Sign in using the administrator credentials contained in the restored archive. Recovery copies can be downloaded from the backup page. Existing unreferenced photos are retained on disk, and conflicting photo files cause the restore to roll back.
+For an in-place restore, sign in as Super Admin and open **Backup → Restore database**. Select a PostgreSQL custom `.dump`, UDI `.zip` or UDI `.sql` file of up to 64 MB. Type `RESTORE` and select **Start restore**. The archive must have the same Flyway version and tables as the target server. A ZIP can contain a native PostgreSQL dump or an older UDI database export with per-table CSVs. The server creates a database recovery ZIP before replacing records and clears all sessions after a successful restore. Sign in using the administrator credentials from the restored database. Download the pre-restore database ZIP from the restore page.
 
-For an isolated recovery, including an archive from an older supported schema version, provision a new, empty PostgreSQL database owned by the recovery application role. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to that database. Leave the recovery application stopped during the restore. Run the backend JAR from the release that produced the archive, with an image path that does not exist and whose parent directory is writable:
+For an isolated recovery, including an archive from an older supported schema version, provision a new, empty PostgreSQL database owned by the recovery application role. Set `DATABASE_URL`, `DATABASE_USER`, and `DATABASE_PASSWORD` to that database. Leave the recovery application stopped during the restore and use a backend JAR that supports the archive's migration version.
 
 ```sh
-java -jar udi-backend.jar restore-backup /secure/udi-backup.zip /srv/udi/recovered-images
+java -jar udi-backend.jar restore-backup /secure/udi-database-backup.zip
 ```
 
-The command uses Flyway to rebuild the archived schema version and loads the table data in a single transaction. If a restore fails after Flyway runs, provision another empty recovery database and use an unused image path for the retry. After a successful restore, configure the recovery backend to use the recovered database and photo directory. Verify sign-in, sales, inventory, attendance, and photo access before switching traffic.
+The command uses Flyway to rebuild the archived schema version and loads the table data in a single transaction. If a restore fails after Flyway runs, provision another empty recovery database for the retry. After a successful restore, configure the recovery backend to use the recovered database.
 
-Earlier ZIPs containing `database.dump` and the rotating server `.dump` archives use PostgreSQL's native archive format. Restore those with PostgreSQL's `pg_restore` to a separate empty database.
+For isolated recovery from a native PostgreSQL `.dump`, use PostgreSQL's `pg_restore` with a separate empty database. This covers both the rotating server archives and the `database.dump` file from earlier ZIPs.

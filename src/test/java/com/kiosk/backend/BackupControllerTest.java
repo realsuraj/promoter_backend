@@ -62,12 +62,12 @@ class BackupControllerTest {
     var bytes = new byte[] {1, 2, 3};
     when(tokens.backupDownloadUser("owner-session")).thenReturn(superAdmin);
     when(backups.open(superAdmin.id(), id))
-        .thenReturn(new BackupService.Download(new ByteArrayInputStream(bytes), "backup.zip", bytes.length));
+        .thenReturn(new BackupService.Download(new ByteArrayInputStream(bytes), "backup.dump", bytes.length));
 
     api.perform(get(downloadPath, id).cookie(new Cookie(AdminSessionController.COOKIE, "owner-session")))
         .andExpect(status().isOk())
-        .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"backup.zip\""))
-        .andExpect(content().contentType("application/zip"))
+        .andExpect(header().string(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"backup.dump\""))
+        .andExpect(content().contentType("application/octet-stream"))
         .andExpect(content().bytes(bytes));
     verify(backups).release();
   }
