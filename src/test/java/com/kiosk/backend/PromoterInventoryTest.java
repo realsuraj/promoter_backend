@@ -41,10 +41,10 @@ class PromoterInventoryTest {
     audit = new AuditEvents(db, json);
     db.update("INSERT INTO locations(id,name) VALUES('assigned','Assigned Kiosk'),('other','Other Kiosk')");
     db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP1','Test Promoter','assigned')");
-    db.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Mini',0,'CHILD',430)");
+    db.update("INSERT INTO products(id,sku,name,price,product_role,units_per_carton) VALUES('mini','MINI','Mini',0,'CHILD',430)");
     db.update("INSERT INTO products(id,sku,name,price,product_role,available_at_all_locations) VALUES('private','OTHER','Other',0,'CHILD',FALSE)");
     db.update("INSERT INTO product_available_locations(product_id,location_id) VALUES('private','other')");
-    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('assigned','mini',2,20),('other','mini',3,50)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('assigned','mini',2,20),('other','mini',3,50)");
   }
 
   @Test
@@ -54,8 +54,9 @@ class PromoterInventoryTest {
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.locationId").value("assigned"))
         .andExpect(jsonPath("$.products.length()").value(1))
+        .andExpect(jsonPath("$.products[0].pcs").value(20))
         .andExpect(jsonPath("$.products[0].looseUnits").value(20));
-    var submission = count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 14, 20);
+    var submission = count(UUID.randomUUID(), "assigned", "PCS", 14, 20);
     save(api, "mini", submission, 200);
     save(api, "mini", submission, 200);
     save(api, "mini", count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 0, 20), 409);

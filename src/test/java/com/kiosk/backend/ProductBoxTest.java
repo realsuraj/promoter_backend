@@ -67,7 +67,7 @@ class ProductBoxTest {
   }
 
   @Test void editsBackOfficeAndKioskMinimumsIndependently() throws Exception {
-    database.update("INSERT INTO products(id,sku,name,price,units_per_box,minimum_stock) VALUES('pack','PACK','Pack',20,10,3)");
+    database.update("INSERT INTO products(id,sku,name,price,units_per_carton,minimum_stock) VALUES('pack','PACK','Pack',20,10,3)");
     String path = PRODUCTS + "/pack/minimum-stock";
     mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
             .content("{\"backOfficeMinimumStock\":20}"))
@@ -119,11 +119,11 @@ class ProductBoxTest {
 
   @Test void editsBoxSizeWithoutChangingStockOrCompletedTransfers() throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('north','North'),('south','South')");
-    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
-    database.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes) VALUES('north','mini',3),('south','mini',2)");
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_carton) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons) VALUES('north','mini',3),('south','mini',2)");
     database.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('north','mini',48)");
     String completedId = "a".repeat(32);
-    database.update("INSERT INTO back_office_transfers(request_id,location_id,product_id,boxes,units) VALUES(?,'north','mini',2,48)", completedId);
+    database.update("INSERT INTO back_office_transfers(request_id,location_id,product_id,cartons,units) VALUES(?,'north','mini',2,48)", completedId);
 
     String boxSizePath = INVENTORY + "/products/mini/box-size";
     String update = """
@@ -150,13 +150,13 @@ class ProductBoxTest {
             .content(transfer.formatted("b".repeat(32))))
         .andExpect(status().isConflict());
 
-    assertEquals(3, database.queryForObject("SELECT boxes FROM back_office_location_stock WHERE location_id='north' AND product_id='mini'", Integer.class));
-    assertEquals(2, database.queryForObject("SELECT boxes FROM back_office_location_stock WHERE location_id='south' AND product_id='mini'", Integer.class));
+    assertEquals(3, database.queryForObject("SELECT cartons FROM back_office_location_stock WHERE location_id='north' AND product_id='mini'", Integer.class));
+    assertEquals(2, database.queryForObject("SELECT cartons FROM back_office_location_stock WHERE location_id='south' AND product_id='mini'", Integer.class));
     assertEquals(48, database.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='north' AND product_id='mini'", Integer.class));
   }
 
   @Test void rejectsInvalidBoxSizeEdits() throws Exception {
-    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_carton) VALUES('mini','MINI','Sample mini',0,'CHILD',24)");
     String path = INVENTORY + "/products/mini/box-size";
     for (String size : new String[] {"null", "0", "2.5", "2147483648"}) {
       mvc.perform(put(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON).content("""
@@ -164,7 +164,7 @@ class ProductBoxTest {
               """.formatted(size)))
           .andExpect(status().isBadRequest());
     }
-    assertEquals(24, database.queryForObject("SELECT units_per_box FROM products WHERE id='mini'", Integer.class));
+    assertEquals(24, database.queryForObject("SELECT units_per_carton FROM products WHERE id='mini'", Integer.class));
   }
 
   @ParameterizedTest
@@ -172,7 +172,7 @@ class ProductBoxTest {
   void editsLooseUnitsAndKeepsThemWhenSendingSealedBoxes(String role) throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
     int price = "PARENT".equals(role) ? 199 : 0;
-    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('pack','PACK','Sample pack',?,?,24)", price, role);
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_carton) VALUES('pack','PACK','Sample pack',?,?,24)", price, role);
     String stockPath = INVENTORY + "/locations/kiosk/products/pack/stock";
     mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
             .content("""
@@ -181,7 +181,7 @@ class ProductBoxTest {
         .andExpect(status().isConflict());
     mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
             .content("""
-                {"boxes":3,"expectedBoxes":0,"looseMinis":11,"expectedLooseMinis":0,"expectedUnitsPerBox":24}
+                {"boxes":3,"expectedBoxes":0,"pcs":11,"expectedPcs":0,"expectedUnitsPerBox":24}
                 """))
         .andExpect(status().isOk());
     mvc.perform(put(stockPath).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
@@ -197,6 +197,7 @@ class ProductBoxTest {
     mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.stocks[0].boxes").value(0))
+        .andExpect(jsonPath("$.stocks[0].pcs").value(11))
         .andExpect(jsonPath("$.stocks[0].looseMinis").value(11));
   }
 
@@ -214,7 +215,7 @@ class ProductBoxTest {
   @Test void sendsLooseUnitsWithoutABoxSizeAndOnlyAppliesEachTransferOnce() throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
     database.update("INSERT INTO products(id,sku,name,price,product_role) VALUES('mini','MINI','Sample mini',0,'CHILD')");
-    database.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('kiosk','mini',0,11)");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('kiosk','mini',0,11)");
     String transfer = """
         {"requestId":"%s","locationId":"kiosk","productId":"mini","looseUnits":%d}
         """;
@@ -238,13 +239,13 @@ class ProductBoxTest {
     mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
         .andExpect(status().isOk()).andExpect(jsonPath("$.stocks").isEmpty());
     assertEquals(11, database.queryForObject("SELECT stock FROM product_location_stock WHERE product_id='mini' AND location_id='kiosk'", Integer.class));
-    assertEquals(2, database.queryForObject("SELECT COUNT(*) FROM back_office_transfers WHERE boxes=0", Integer.class));
+    assertEquals(2, database.queryForObject("SELECT COUNT(*) FROM back_office_transfers WHERE cartons=0", Integer.class));
   }
 
   @Test void sendsBoxesAndLooseUnitsTogetherAndOnlyAppliesEachTransferOnce() throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
-    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_box) VALUES('mini','MINI','Sample mini',0,'CHILD',430)");
-    database.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('kiosk','mini',2,20)");
+    database.update("INSERT INTO products(id,sku,name,price,product_role,units_per_carton) VALUES('mini','MINI','Sample mini',0,'CHILD',430)");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('kiosk','mini',2,20)");
     String transfer = """
         {"requestId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","locationId":"kiosk","productId":"mini","boxes":%d,"looseUnits":%d,"expectedUnitsPerBox":430}
         """;

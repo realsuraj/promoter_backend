@@ -53,9 +53,9 @@ class InventoryReconciliationTest {
         """);
     db.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk A')");
     db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP','Staff','kiosk')");
-    db.update("INSERT INTO products(id,sku,name,price,units_per_box) VALUES('pack','PACK','Wafer pack',10,10)");
+    db.update("INSERT INTO products(id,sku,name,price,units_per_carton) VALUES('pack','PACK','Wafer pack',10,10)");
     db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES('pack','kiosk',100)");
-    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes) VALUES('kiosk','pack',5)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons) VALUES('kiosk','pack',5)");
     today = LocalDate.now(zone);
     var start = today.atStartOfDay(zone).toOffsetDateTime().plusNanos(1000000);
     db.update("UPDATE kiosk_inventory_tracking SET started_at=?", start);

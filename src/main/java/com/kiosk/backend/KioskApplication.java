@@ -364,7 +364,7 @@ class ApiController {
         SELECT p.id,p.sku,p.name,p.image_url AS "imageUrl",c.name AS category,p.category_id AS "categoryId",
                p.product_role AS "role",p.total_quantity AS "totalQuantity",p.minimum_stock AS "minimumStock",
                p.back_office_minimum_stock AS "backOfficeMinimumStock",p.total_minimum_stock AS "totalMinimumStock",
-               p.units_per_box AS "unitsPerBox",p.available_at_all_locations,
+               p.units_per_carton AS "unitsPerBox",p.available_at_all_locations,
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
         """;
@@ -725,7 +725,7 @@ class ApiController {
     if (!all("SELECT id FROM sale_items WHERE product_id=?",id).isEmpty())
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Product has sales history; set it inactive instead");
     if (!all("SELECT 1 FROM back_office_location_stock WHERE product_id=? UNION ALL " +
-        "SELECT 1 FROM back_office_stock WHERE product_id=? AND boxes>0 LIMIT 1",id,id).isEmpty())
+        "SELECT 1 FROM back_office_stock WHERE product_id=? AND cartons>0 LIMIT 1",id,id).isEmpty())
       throw new ResponseStatusException(HttpStatus.CONFLICT,"The product still has back-office stock. Reconcile its stock before deleting it.");
     var stock = all("SELECT location_id AS \"locationId\", stock FROM product_location_stock WHERE product_id=? AND stock>0 ORDER BY location_id FOR UPDATE",id);
     for (var balance : stock) InventoryMovements.record(db, id, balance.get("locationId").toString(),

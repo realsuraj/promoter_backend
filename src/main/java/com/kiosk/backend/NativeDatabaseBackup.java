@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -111,7 +112,7 @@ final class NativeDatabaseBackup {
         var shared = new ArrayList<String>();
         boolean[] keep = new boolean[incoming.size()];
         for (int i = 0; i < incoming.size(); i++) {
-          String name = incoming.get(i);
+          String name = compatibleColumn(source.name(), incoming.get(i), expected);
           keep[i] = expected.contains(name);
           if (keep[i]) shared.add(BackupDatabase.quote(name));
         }
@@ -155,6 +156,27 @@ final class NativeDatabaseBackup {
     if (relation.schema().equals("operations") && !sourceTables.containsKey(relation)
         && !sourceSequences.containsKey(relation)) return new Relation(sourceSchema, relation.name());
     return relation;
+  }
+
+  private static String compatibleColumn(String table, String column, List<String> expected) {
+    if (expected.contains(column)) return column;
+    String previousPcs = switch (table) {
+      case "back_office_location_stock" -> "loose_minis";
+      case "back_office_transfers" -> "loose_units";
+      default -> null;
+    };
+    if (previousPcs != null) {
+      if (column.equals(previousPcs) && expected.contains("pcs")) return "pcs";
+      if (column.equals("pcs") && expected.contains(previousPcs)) return previousPcs;
+    }
+    // V49 renamed the existing carton quantities without changing their meaning.
+    String previous = table.equals("products") ? "units_per_box" : "boxes";
+    String current = table.equals("products") ? "units_per_carton" : "cartons";
+    if (table.equals("products") || Set.of("back_office_stock", "back_office_location_stock", "back_office_transfers").contains(table)) {
+      if (column.equals(previous) && expected.contains(current)) return current;
+      if (column.equals(current) && expected.contains(previous)) return previous;
+    }
+    return column;
   }
 
   private void scan(Path script, CopyManager copy, Map<Relation, Plan> commands) throws IOException, SQLException {
