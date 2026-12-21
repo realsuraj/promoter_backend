@@ -42,7 +42,11 @@ class PromoterBreaksPostgresTest {
       var inventory = request("INVENTORY_MANAGER", null);
       var tea = breaks.adminTypes(manager, null).stream().filter(type -> type.label().equals("Tea break"))
           .findFirst().orElseThrow();
+      assertEquals(15, tea.durationMinutes());
       assertEquals(3, breaks.adminTypes(manager, null).size());
+      assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ResponseStatusException.class,
+          () -> breaks.updateType(manager, tea.id(), new PromoterBreaksController.TypeSettings("Tea break", true, 0)))
+          .getStatusCode());
       assertEquals(HttpStatus.FORBIDDEN,
           assertThrows(ResponseStatusException.class, () -> breaks.adminTypes(inventory, null)).getStatusCode());
       assertFalse(breaks.status(promoter, "device-punch").punchSynced());
@@ -59,7 +63,13 @@ class PromoterBreaksPostgresTest {
 
       var open = transaction.execute(status -> breaks.start(promoter, input)).activeBreak();
       assertEquals(input.requestId(), open.id());
+      assertEquals(15, open.plannedMinutes());
       assertEquals(open.id(), transaction.execute(status -> breaks.start(promoter, input)).activeBreak().id());
+      assertEquals(65, breaks.updateType(manager, tea.id(),
+          new PromoterBreaksController.TypeSettings("Tea break", true, 65)).durationMinutes());
+      assertEquals(65, breaks.status(promoter, "device-punch").types().stream()
+          .filter(type -> type.id().equals(tea.id())).findFirst().orElseThrow().durationMinutes());
+      assertEquals(15, breaks.status(promoter, "device-punch").activeBreak().plannedMinutes());
       var second = new PromoterBreaksController.StartBreak("device-punch", tea.id(), UUID.randomUUID());
       assertEquals(HttpStatus.CONFLICT, assertThrows(ResponseStatusException.class,
           () -> transaction.execute(status -> breaks.start(promoter, second))).getStatusCode());
@@ -67,8 +77,11 @@ class PromoterBreaksPostgresTest {
           () -> transaction.execute(status -> breaks.end(other, open.id()))).getStatusCode());
       assertNull(transaction.execute(status -> breaks.end(promoter, open.id())).activeBreak());
       assertNull(transaction.execute(status -> breaks.end(promoter, open.id())).activeBreak());
-      assertEquals(second.requestId(), transaction.execute(status -> breaks.start(promoter, second)).activeBreak().id());
-      breaks.updateType(manager, tea.id(), new PromoterBreaksController.TypeSettings("Morning break", false));
+      var next = transaction.execute(status -> breaks.start(promoter, second)).activeBreak();
+      assertEquals(second.requestId(), next.id());
+      assertEquals(65, next.plannedMinutes());
+      assertEquals(65, breaks.updateType(manager, tea.id(),
+          new PromoterBreaksController.TypeSettings("Morning break", false, null)).durationMinutes());
       assertEquals(second.requestId(), breaks.status(promoter, "device-punch").activeBreak().id());
 
       var workDate = db.queryForObject("SELECT work_date FROM attendance_days WHERE promoter_id='p'", LocalDate.class);
