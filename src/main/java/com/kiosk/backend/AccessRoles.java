@@ -12,13 +12,23 @@ final class AccessRoles {
     return isAdmin(role) || INVENTORY_MANAGER.equals(role);
   }
   static final String ASM = "ASM";
-  static final String STORE_MANAGER = "STORE_MANAGER";
+  static final String HO = "HO";
+  static final String BRAND_MANAGER = "BRAND_MANAGER";
+  static boolean isFieldRole(String role) {
+    return HO.equals(role) || BRAND_MANAGER.equals(role) || ASM.equals(role);
+  }
+  static boolean canManageField(String role) {
+    return isAdmin(role) || HO.equals(role);
+  }
   static final String FINANCE = "FINANCE";
   static boolean canUseFinance(String role) {
     return isAdmin(role) || FINANCE.equals(role);
   }
   static boolean canUseAdminSession(String role) {
-    return isStaff(role) || FINANCE.equals(role) || ASM.equals(role);
+    return isStaff(role) || FINANCE.equals(role) || isFieldRole(role);
+  }
+  static boolean isEmployee(String role) {
+    return isStaff(role) || isFieldRole(role);
   }
   static boolean isStaff(String role) {
     return isPromoterManager(role) || isInventoryManager(role);

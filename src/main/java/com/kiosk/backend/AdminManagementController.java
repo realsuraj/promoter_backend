@@ -15,7 +15,7 @@ import java.util.*;
 @RequestMapping("/api/v1/admin/admins")
 class AdminManagementController {
   private static final Set<String> MANAGER_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER);
-  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE, AccessRoles.ASM, AccessRoles.STORE_MANAGER);
+  private static final Set<String> ASSIGNABLE_ROLES = Set.of(AccessRoles.PROMOTER_MANAGER, AccessRoles.INVENTORY_MANAGER, AccessRoles.FINANCE, AccessRoles.ASM, AccessRoles.HO, AccessRoles.BRAND_MANAGER);
   private final JdbcTemplate database;
   private final BCryptPasswordEncoder encoder;
   private final AuditEvents audit;
@@ -43,7 +43,7 @@ class AdminManagementController {
     requireSuperAdmin(request);
     return database.queryForList("""
         SELECT id,login,display_name AS name,role FROM authenticated_users
-        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','STORE_MANAGER') ORDER BY LOWER(display_name),LOWER(login),id
+        WHERE role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','HO','BRAND_MANAGER') ORDER BY LOWER(display_name),LOWER(login),id
         """);
   }
 
@@ -54,8 +54,18 @@ class AdminManagementController {
         SELECT u.id,u.login,u.display_name AS name,u.role,
           CASE WHEN u.role='PROMOTER' THEN p.status ELSE 'Active' END AS status
         FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id
-        WHERE u.role IN ('PROMOTER','ASM','STORE_MANAGER')
+        WHERE u.role IN ('PROMOTER','ASM','HO','BRAND_MANAGER')
         ORDER BY LOWER(u.display_name),LOWER(u.login),u.id
+        """);
+  }
+
+  @GetMapping("/field-users")
+  List<Map<String,Object>> fieldUsers(HttpServletRequest request) {
+    requireSuperAdmin(request);
+    return database.queryForList("""
+        SELECT id,login,display_name AS name,role,'Active' AS status FROM authenticated_users
+        WHERE role IN ('HO','BRAND_MANAGER','ASM')
+        ORDER BY LOWER(display_name),LOWER(login),id
         """);
   }
 
@@ -66,7 +76,7 @@ class AdminManagementController {
     var actor = requireSuperAdmin(request);
     var rows = database.queryForList("""
         SELECT id,display_name,role,promoter_id FROM app_users
-        WHERE id=? AND role IN ('PROMOTER','ASM','STORE_MANAGER') FOR UPDATE
+        WHERE id=? AND role IN ('PROMOTER','ASM','HO','BRAND_MANAGER') FOR UPDATE
         """,id);
     if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Mobile account not found.");
     var account = rows.get(0);
@@ -93,7 +103,7 @@ class AdminManagementController {
       throw invalid("Use an initial password of at least 12 characters and at most 72 bytes.");
     String role = Objects.toString(body.role(), "");
     if (!ASSIGNABLE_ROLES.contains(role))
-      throw invalid("Select Promoter Manager, Inventory Manager, Finance, ASM, or Store Manager.");
+      throw invalid("Select Promoter Manager, Inventory Manager, Finance, HO, Brand Manager, or Area Sales Manager.");
     String id=UUID.randomUUID().toString();
     try {
       database.update("""
@@ -116,7 +126,7 @@ class AdminManagementController {
         SELECT u.login, u.display_name AS name, u.role AS stored_role,
                CASE WHEN s.user_id IS NULL THEN u.role ELSE 'SUPER_ADMIN' END AS role
         FROM app_users u LEFT JOIN super_admins s ON s.user_id = u.id
-        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE','ASM','STORE_MANAGER')
+        WHERE u.id = ? AND u.role IN ('ADMIN', 'PROMOTER_MANAGER', 'INVENTORY_MANAGER', 'FINANCE','ASM','HO','BRAND_MANAGER')
         FOR UPDATE OF u
         """, id);
     if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Admin account not found.");
@@ -124,8 +134,8 @@ class AdminManagementController {
     String currentRole = current.get("role").toString();
     String role = Objects.toString(body.role(), currentRole);
     boolean roleChanged = !currentRole.equals(role);
-    if (roleChanged && (!MANAGER_ROLES.contains(currentRole) || !MANAGER_ROLES.contains(role)))
-      throw invalid("Only manager accounts can switch between Promoter Manager and Inventory Manager.");
+    if (roleChanged && !(MANAGER_ROLES.contains(currentRole) && MANAGER_ROLES.contains(role)) && !(AccessRoles.isFieldRole(currentRole) && AccessRoles.isFieldRole(role)))
+      throw invalid("Choose a role within the current account workspace.");
     String login = validLogin(body.login());
     String name = validName(body.name());
     var before = Map.of("login", current.get("login"), "name", current.get("name"), "role", currentRole);

@@ -48,6 +48,12 @@ class AdminManagementTest {
   }
 
   private String bearer(String login) { return "Bearer "+tokens.login(login,PASSWORD).get("accessToken"); }
+  @Test void employeeLoginAcceptsOperationsAccountsButNotPromoters() {
+    db.update("INSERT INTO app_users(id,login,password_hash,role,display_name) VALUES('manager','manager',?,'PROMOTER_MANAGER','Manager')",originalPasswordHash);
+    assertNotNull(tokens.login("manager",PASSWORD,"EMPLOYEE").get("accessToken"));
+    assertThrows(org.springframework.web.server.ResponseStatusException.class,() -> tokens.login("EMP",PASSWORD,"EMPLOYEE"));
+    assertNotNull(tokens.login("EMP",PASSWORD,"PROMOTER").get("accessToken"));
+  }
   private String body(String login,String password) throws Exception {
     return mapper.writeValueAsString(Map.of("login",login,"name","New Admin","password",password,"role","PROMOTER_MANAGER"));
   }

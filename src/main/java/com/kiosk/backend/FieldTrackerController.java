@@ -27,12 +27,12 @@ class FieldTrackerController {
 
   record Activity(Integer serial, Integer revision, String asmId, String asmName, String city,
                   LocalDate start, LocalDate end, String status, String purpose, String brand,
-                  String store, String displayType, boolean removePhoto) {}
+                  String store, String displayType, String location, String allocatedBy, boolean removePhoto, boolean createOutlet) {}
 
   private Principal authorize(HttpServletRequest request, String tracker) {
     if (!(request.getAttribute("principal") instanceof Principal actor)
-        || !(AccessRoles.isAdmin(actor.role()) || AccessRoles.ASM.equals(actor.role())
-            || (AccessRoles.STORE_MANAGER.equals(actor.role()) && "visibility".equals(tracker))))
+        || !(AccessRoles.canManageField(actor.role()) || AccessRoles.ASM.equals(actor.role())
+            || (AccessRoles.BRAND_MANAGER.equals(actor.role()) && "visibility".equals(tracker))))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Tracker access required.");
     if (!Set.of("travel","visibility").contains(tracker))
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown tracker.");
@@ -43,18 +43,19 @@ class FieldTrackerController {
   Map<String,Object> list(HttpServletRequest request, @PathVariable String tracker, @RequestParam int year) {
     var actor = authorize(request,tracker);
     if (year < 1900 || year > 9999) throw invalid("Invalid year.");
-    boolean admin = AccessRoles.isAdmin(actor.role());
+    boolean admin = AccessRoles.canManageField(actor.role());
     var rows = db.queryForList("""
         SELECT a.serial_no AS serial,a.revision,a.asm_id AS "asmId",COALESCE(u.display_name,a.asm_name) AS "asmName",
                a.city,a.start_date AS "start",a.end_date AS "end",a.status,a.purpose,a.brand,
-               a.store_name AS store,a.display_type AS "displayType",a.photo IS NOT NULL AS "hasPhoto"
+               a.store_name AS store,a.display_type AS "displayType",a.outlet_location AS location,
+               a.allocated_by_name AS "allocatedBy",a.photo IS NOT NULL AS "hasPhoto"
         FROM field_ops.activities a LEFT JOIN app_users u ON u.id=a.asm_id
         WHERE a.tracker=? AND a.deleted_at IS NULL AND a.start_date<=? AND a.end_date>=? AND (? OR a.asm_id=? OR a.store_manager_id=?)
         ORDER BY a.start_date,a.serial_no
         """,tracker,LocalDate.of(year,12,31),LocalDate.of(year,1,1),admin,actor.id(),actor.id());
     var people = db.queryForList("""
         SELECT id,display_name AS name,login FROM app_users WHERE role='ASM' AND (? OR id=?) ORDER BY display_name,id
-        """,admin || AccessRoles.STORE_MANAGER.equals(actor.role()),actor.id());
+        """,admin || AccessRoles.BRAND_MANAGER.equals(actor.role()),actor.id());
     return Map.of("rows",rows,"people",people,"masters",tracker.equals("visibility") ? masters() : Map.of());
   }
 
@@ -69,7 +70,7 @@ class FieldTrackerController {
   @Transactional
   Map<String,Object> addMaster(HttpServletRequest request,@PathVariable String tracker,@RequestBody Master input) {
     var actor = authorize(request,tracker);
-    if (!AccessRoles.isAdmin(actor.role()) || !"visibility".equals(tracker))
+    if (!AccessRoles.canManageField(actor.role()) || !"visibility".equals(tracker))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN,"Administrator access required.");
     // Serialize new names, including concurrent requests with different capitalization.
     db.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker='visibility' FOR UPDATE",Integer.class);
@@ -136,7 +137,7 @@ class FieldTrackerController {
     var results = db.queryForList("""
         SELECT photo FROM field_ops.activities WHERE tracker=? AND serial_no=?
           AND deleted_at IS NULL AND photo IS NOT NULL AND (? OR asm_id=? OR store_manager_id=?)
-        """,byte[].class,tracker,serial,AccessRoles.isAdmin(actor.role()),actor.id(),actor.id());
+        """,byte[].class,tracker,serial,AccessRoles.canManageField(actor.role()),actor.id(),actor.id());
     if (results.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Photo unavailable.");
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG).body(results.get(0));
   }
@@ -146,14 +147,14 @@ class FieldTrackerController {
   Map<String,Integer> save(HttpServletRequest request,@PathVariable String tracker,
       @RequestPart("activity") Activity input,@RequestPart(value="photo",required=false) MultipartFile photo) {
     var actor = authorize(request,tracker);
-    boolean admin = AccessRoles.isAdmin(actor.role()), travel = tracker.equals("travel");
+    boolean admin = AccessRoles.canManageField(actor.role()), travel = tracker.equals("travel");
     var statuses = travel ? Set.of("Planned","Completed","Cancelled") : Set.of("Planned","Live","Completed","Not executed");
     if (!statuses.contains(Objects.toString(input.status(),""))) throw invalid("Choose a valid status.");
     if (input.start()==null || input.end()==null || input.start().getYear()<1900 || input.end().getYear()>9999
         || input.end().isBefore(input.start())) throw invalid("Check the start and end dates.");
     var asmId = AccessRoles.ASM.equals(actor.role()) ? actor.id() : input.asmId();
     String name;
-    if (AccessRoles.STORE_MANAGER.equals(actor.role()) && (asmId == null || asmId.isBlank()))
+    if (AccessRoles.BRAND_MANAGER.equals(actor.role()) && (asmId == null || asmId.isBlank()))
       throw invalid("Choose an ASM account.");
     if (asmId == null || asmId.isBlank()) {
       asmId = null;
@@ -168,11 +169,24 @@ class FieldTrackerController {
     var brand = travel ? null : field(input.brand(),120,"brand");
     var store = travel ? null : field(input.store(),160,"store");
     var display = travel ? null : field(input.displayType(),80,"display type");
+    // Older mobile clients omit these fields. Preserve existing values on their edits.
+    var location = travel || input.location()==null ? null : field(input.location(),240,"outlet location");
+    var allocatedBy = travel || input.allocatedBy()==null ? null : field(input.allocatedBy(),160,"allocating user name");
     if (!travel) {
       if (db.queryForObject("SELECT COUNT(*) FROM field_ops.brands WHERE name=?",Integer.class,brand)==0)
         throw invalid("Choose a brand from the master list.");
-      if (db.queryForObject("SELECT COUNT(*) FROM field_ops.stores WHERE name=? AND city=?",Integer.class,store,city)==0)
+      if (input.createOutlet()) {
+        // A typed outlet is registered in the same transaction as the authorized display save.
+        db.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker='visibility' FOR UPDATE",Integer.class);
+        var matches=db.queryForList("SELECT name,city FROM field_ops.stores WHERE lower(name)=lower(?) AND lower(city)=lower(?) ORDER BY name,city",store,city);
+        if (matches.isEmpty()) db.update("INSERT INTO field_ops.stores(name,city) VALUES(?,?)",store,city);
+        else {
+          store=(String)matches.get(0).get("name");
+          city=(String)matches.get(0).get("city");
+        }
+      } else if (db.queryForObject("SELECT COUNT(*) FROM field_ops.stores WHERE name=? AND city=?",Integer.class,store,city)==0) {
         throw invalid("Choose a store and its city from the master list.");
+      }
     }
     byte[] jpeg = null;
     if (photo != null) {
@@ -190,15 +204,18 @@ class FieldTrackerController {
       serial = db.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker=?",Integer.class,tracker);
       db.update("""
           INSERT INTO field_ops.activities(tracker,serial_no,asm_id,asm_name,city,start_date,end_date,status,
-            purpose,brand,store_name,display_type,photo,updated_by,store_manager_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-          """,tracker,serial,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,jpeg,actor.id(),AccessRoles.STORE_MANAGER.equals(actor.role()) ? actor.id() : null);
+            purpose,brand,store_name,display_type,outlet_location,allocated_by_name,photo,updated_by,store_manager_id)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          """,tracker,serial,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,location,
+          travel ? null : Objects.toString(allocatedBy,actor.name()),jpeg,actor.id(),AccessRoles.BRAND_MANAGER.equals(actor.role()) ? actor.id() : null);
     } else {
       int changed = db.update("""
           UPDATE field_ops.activities SET asm_id=?,asm_name=?,city=?,start_date=?,end_date=?,status=?,purpose=?,
-            brand=?,store_name=?,display_type=?,photo=CASE WHEN ? THEN ? ELSE photo END,
+            brand=?,store_name=?,display_type=?,outlet_location=COALESCE(?,outlet_location),
+            allocated_by_name=COALESCE(?,allocated_by_name),photo=CASE WHEN ? THEN ? ELSE photo END,
             updated_by=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1
           WHERE tracker=? AND serial_no=? AND revision=? AND deleted_at IS NULL AND (? OR asm_id=? OR store_manager_id=?)
-          """,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,
+          """,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,location,allocatedBy,
           jpeg!=null || input.removePhoto(),jpeg,actor.id(),tracker,serial,input.revision(),admin,actor.id(),actor.id());
       if (changed != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Activity changed or unavailable. Refresh and try again.");
     }

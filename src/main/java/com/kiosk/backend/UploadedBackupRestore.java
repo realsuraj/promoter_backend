@@ -93,7 +93,7 @@ class UploadedBackupRestore {
       } else {
         archive.transferTo(staged);
       }
-      if (extension.equals("dump")) return restoreDump(connection, schema, version, staged);
+      if (extension.equals("dump")) return restoreDump(connection, schema, staged);
 
       try (var zip = new ZipFile(staged.toFile())) {
         var backup = DatabaseBackupZip.inspect(zip);
@@ -103,7 +103,7 @@ class UploadedBackupRestore {
             try (var input = DatabaseBackupZip.entryStream(zip, backup.nativeDump())) {
               Files.copy(input, dump, StandardCopyOption.REPLACE_EXISTING);
             }
-            return restoreDump(connection, schema, version, dump);
+            return restoreDump(connection, schema, dump);
           } finally {
             Files.deleteIfExists(dump);
           }
@@ -120,7 +120,7 @@ class UploadedBackupRestore {
     }
   }
 
-  private String restoreDump(Connection connection, String schema, String version, Path dump)
+  private String restoreDump(Connection connection, String schema, Path dump)
       throws IOException, SQLException, InterruptedException {
     var script = Files.createTempFile("udi-restore-", ".sql");
     try {
@@ -131,7 +131,6 @@ class UploadedBackupRestore {
       } catch (IOException invalid) {
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Select a readable PostgreSQL dump containing a UDI database backup.", invalid);
       }
-      requireVersion(backup.version(), version);
       String safety = createSafetyBackup(connection);
       try {
         backup.restore(script, connection, schema);

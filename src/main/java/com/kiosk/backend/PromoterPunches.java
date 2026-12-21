@@ -59,6 +59,7 @@ final class PromoterPunches {
       name=days.get(0).get("location_name");
     }
     if (name==null) return false;
+    if(new AttendanceDayRepository(db).resetSince(day,in)) return true;
     return db.update("""
         INSERT INTO presence_reports(id,source_presence_id,access_id,promoter_id,location_id,location_name,checked_in_at,checked_out_at,attendance_day_id)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING

@@ -68,6 +68,7 @@ final class AttendanceDayService {
     var deletedAt=Timestamp.valueOf(LocalDateTime.ofInstant(clock.instant(),ZoneOffset.UTC));
     int fixes=db.update("UPDATE location_events SET deleted_at=? WHERE attendance_day_id=? AND deleted_at IS NULL",deletedAt,dayId);
     int punches=db.update("UPDATE presence_reports SET deleted_at=? WHERE attendance_day_id=? AND deleted_at IS NULL",deletedAt,dayId);
+    if(fixes+punches>0) db.update("UPDATE attendance_days SET reset_at=? WHERE id=?",deletedAt,dayId);
     return new DeletedEvidence(fixes,punches);
   }
 

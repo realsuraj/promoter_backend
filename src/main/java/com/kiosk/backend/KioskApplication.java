@@ -84,10 +84,11 @@ class TokenService {
     var accountIds = db.queryForList("SELECT id FROM app_users WHERE LOWER(login)=LOWER(?) FOR UPDATE", String.class, login);
     if (accountIds.isEmpty() || password == null)
       throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
-    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','STORE_MANAGER') OR p.status='Active')",accountIds.get(0));
+    var rows=db.queryForList("SELECT u.* FROM authenticated_users u LEFT JOIN promoters p ON p.id=u.promoter_id WHERE u.id=? AND (u.role IN ('ADMIN','SUPER_ADMIN','PROMOTER_MANAGER','INVENTORY_MANAGER','FINANCE','ASM','HO','BRAND_MANAGER') OR p.status='Active')",accountIds.get(0));
     if(rows.isEmpty() || !encoder.matches(password,Objects.toString(rows.get(0).get("password_hash")))) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     var row=rows.get(0); Principal p=new Principal(Objects.toString(row.get("id")),Objects.toString(row.get("login")),Objects.toString(row.get("role")),Objects.toString(row.get("display_name")),(String)row.get("promoter_id"));
-    if (role != null && !role.equals(p.role())) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
+    if (role != null && !("EMPLOYEE".equals(role) ? AccessRoles.isEmployee(p.role()) : role.equals(p.role())))
+      throw new ResponseStatusException(HttpStatus.UNAUTHORIZED,"Invalid login or password");
     return tokens(p);
   }
   Map<String,Object> tokens(Principal p) {
@@ -178,7 +179,7 @@ class AuthFilter extends OncePerRequestFilter {
     String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}
     String path = req.getRequestURI();
-    if ((AccessRoles.ASM.equals(p.role()) || AccessRoles.STORE_MANAGER.equals(p.role())) && !path.startsWith("/api/v1/admin/trackers/")
+    if (AccessRoles.isFieldRole(p.role()) && !path.startsWith("/api/v1/admin/trackers/")
         && !"/api/v1/auth/change-password".equals(path)) {
       res.sendError(403,"Tracker access only");
       return;
@@ -322,6 +323,14 @@ class ApiController {
   }
   @GetMapping("/promoter/attendance/today") Map<String,Object> today(HttpServletRequest r){Principal p=require(r,"PROMOTER");return locationEvidence.today(p.promoterId());}
   @GetMapping("/promoter/attendance/history") List<Map<String,Object>> attendanceHistory(HttpServletRequest r){Principal p=require(r,"PROMOTER");return locationEvidence.history(p.promoterId());}
+  @GetMapping("/promoter/attendance/resets") Map<String,String> attendanceResets(HttpServletRequest r) {
+    Principal p=require(r,"PROMOTER");
+    var resets=new LinkedHashMap<String,String>();
+    db.query("SELECT id,reset_at FROM attendance_days WHERE promoter_id=? AND reset_at IS NOT NULL",row -> {
+      resets.put(row.getString("id"),row.getTimestamp("reset_at").toLocalDateTime().toInstant(ZoneOffset.UTC).toString());
+    },p.promoterId());
+    return resets;
+  }
   @GetMapping("/promoter/targets") List<Map<String,Object>> targets(HttpServletRequest r){require(r,"PROMOTER");LocalDate now=LocalDate.now();return List.of(Map.of("targetType","SALES_REVENUE","scopeType","PROMOTER","periodType","MONTHLY","periodStart",now.withDayOfMonth(1).toString(),"periodEnd",now.withDayOfMonth(now.lengthOfMonth()).toString(),"targetValue",50000,"actualValue",0,"achievementPercent",0));}
   @Transactional
   @PostMapping("/promoter/location-events/batch") List<Map<String,Object>> events(HttpServletRequest r,@RequestBody Map<String,List<Map<String,Object>>> body){Principal p=require(r,"PROMOTER");List<Map<String,Object>> events=body.getOrDefault("events",List.of());if(events.size()>100)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A location batch may contain at most 100 samples.");return locationEvidence.batch(p.promoterId(),events);}
@@ -337,7 +346,7 @@ class ApiController {
   }
   @PostMapping("/promoter/location-status") Map<String,Object> locationStatus(HttpServletRequest r,@RequestBody Map<String,String>b){require(r,"PROMOTER");return Map.of("status",b.getOrDefault("status","UNKNOWN"));}
 
-  @PostMapping({"/promoter/punches","/promoter/punch-outs"}) List<String> savePunches(
+  @Transactional @PostMapping({"/promoter/punches","/promoter/punch-outs"}) List<String> savePunches(
       HttpServletRequest request,@RequestBody Map<String,List<Map<String,String>>> body) {
     var promoter=require(request,"PROMOTER");
     var punches=body.getOrDefault("punches",List.of());
