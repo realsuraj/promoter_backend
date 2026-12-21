@@ -18,7 +18,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class FieldTrackerTest {
   private MockMvc mvc;
-  private String admin,asm,other,finance,owner,storeManager;
+  private String admin,asm,other,finance,owner,brandManager,ho;
   private final String path="/api/v1/admin/trackers/";
   private final String travel="""
       {"asmName":"Other","city":"Pune","start":"2026-12-28","end":"2027-01-09","purpose":"Visit","status":"Planned"}
@@ -33,7 +33,7 @@ class FieldTrackerTest {
     var migration=new ClassPathResource("db/migration/V38__field_operations.sql")
         .getContentAsString(java.nio.charset.StandardCharsets.UTF_8).replace("REFERENCES app_users","REFERENCES public.app_users");
     new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(migration.getBytes())).execute(source);
-    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V39__field_masters_and_deletion.sql"), new ClassPathResource("db/migration/V41__mobile_tracker_accounts.sql")).execute(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V39__field_masters_and_deletion.sql"), new ClassPathResource("db/migration/V41__mobile_tracker_accounts.sql"), new ClassPathResource("db/migration/V46__field_profiles.sql"), new ClassPathResource("db/migration/V47__visibility_allocation_details.sql")).execute(source);
     prepare(new JdbcTemplate(source));
   }
 
@@ -41,17 +41,21 @@ class FieldTrackerTest {
     var encoder=new BCryptPasswordEncoder(4);
     var tokens=new TokenService("tracker-tests-stable-signing-key-32-characters",db,encoder);
     var hash=encoder.encode("test-password");
-    for (var id : new String[]{"owner","admin","one","two","finance","store-manager"})
+    for (var id : new String[]{"owner","admin","one","two","finance","brand-manager","ho"})
       db.update("INSERT INTO app_users(id,login,password_hash,role,display_name) VALUES(?,?,?,?,?)",
-        id,id,hash,(id.equals("admin")||id.equals("owner"))?"ADMIN":id.equals("finance")?"FINANCE":id.equals("store-manager")?"STORE_MANAGER":"ASM",id);
+        id,id,hash,(id.equals("admin")||id.equals("owner"))?"ADMIN":id.equals("finance")?"FINANCE":id.equals("brand-manager")?"BRAND_MANAGER":id.equals("ho")?"HO":"ASM",id);
     db.update("INSERT INTO super_admins(user_id) VALUES('owner')");
     owner="Bearer "+tokens.login("owner","test-password").get("accessToken");
+    ho="Bearer "+tokens.login("ho","test-password","HO").get("accessToken");
     admin="Bearer "+tokens.login("admin","test-password").get("accessToken");
     asm="Bearer "+tokens.login("one","test-password").get("accessToken");
     other="Bearer "+tokens.login("two","test-password").get("accessToken");
     finance="Bearer "+tokens.login("finance","test-password").get("accessToken");
-    storeManager="Bearer "+tokens.login("store-manager","test-password","STORE_MANAGER").get("accessToken");
-    Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> tokens.login("store-manager","test-password","ASM"));
+    brandManager="Bearer "+tokens.login("brand-manager","test-password","BRAND_MANAGER").get("accessToken");
+    for (var account : new String[]{"owner","admin","one","brand-manager","ho"})
+      Assertions.assertNotNull(tokens.login(account,"test-password","EMPLOYEE").get("accessToken"));
+    Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> tokens.login("finance","test-password","EMPLOYEE"));
+    Assertions.assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> tokens.login("brand-manager","test-password","ASM"));
     mvc=MockMvcBuilders.standaloneSetup(new FieldTrackerController(db,new PromoterPhotoFiles(".")),
         new AdminManagementController(db,encoder,org.mockito.Mockito.mock(AuditEvents.class),tokens))
         .addFilters(new AuthFilter(tokens)).build();
@@ -106,25 +110,25 @@ class FieldTrackerTest {
     return new MockMultipartFile("activity","activity.json","application/json",json.getBytes());
   }
 
-  @Test void storeManagerCanOnlySeeVisibilityAndCannotAccessOtherModules() throws Exception {
-    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",storeManager))
+  @Test void brandManagerCanOnlySeeVisibilityAndCannotAccessOtherModules() throws Exception {
+    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",brandManager))
       .andExpect(status().isOk()).andExpect(jsonPath("$.people.length()").value(2));
-    mvc.perform(get(path+"travel").param("year","2026").header("Authorization",storeManager))
+    mvc.perform(get(path+"travel").param("year","2026").header("Authorization",brandManager))
       .andExpect(status().isForbidden());
-    mvc.perform(get("/api/v1/promoter/profile").header("Authorization",storeManager))
+    mvc.perform(get("/api/v1/promoter/profile").header("Authorization",brandManager))
       .andExpect(status().isForbidden());
   }
 
   @Test void superAdminCanListAndResetMobileUsers() throws Exception {
-    var url="/api/v1/admin/admins/mobile-users";
+    var url="/api/v1/admin/admins/field-users";
     mvc.perform(get(url).header("Authorization",owner))
-      .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(3))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(4))
       .andExpect(jsonPath("$[*].password_hash").doesNotExist());
     mvc.perform(get(url).header("Authorization",admin)).andExpect(status().isForbidden());
-    mvc.perform(patch("/api/v1/admin/admins/store-manager/mobile-password")
+    mvc.perform(patch("/api/v1/admin/admins/brand-manager/mobile-password")
       .header("Authorization",owner).contentType("application/json")
       .content("{\"password\":\"new-mobile-password\"}")).andExpect(status().isNoContent());
-    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",storeManager))
+    mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",brandManager))
       .andExpect(status().isUnauthorized());
   }
 
@@ -132,6 +136,8 @@ class FieldTrackerTest {
     String url=path+"travel";
     mvc.perform(multipart(url).file(data(travel)).header("Authorization",asm))
       .andExpect(status().isOk()).andExpect(jsonPath("$.serial").value(1));
+    mvc.perform(get(path+"travel").param("year","2026").header("Authorization",ho)).andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].asmName").value("one"));
+    mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization",ho)).andExpect(status().isForbidden());
     for (String year : new String[]{"2026","2027"})
       mvc.perform(get(url).param("year",year).header("Authorization",admin))
         .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].asmName").value("one"))
@@ -171,10 +177,13 @@ class FieldTrackerTest {
     ImageIO.write(new BufferedImage(10,10,BufferedImage.TYPE_INT_RGB),"png",image);
     mvc.perform(multipart(url).file(data(row)).file("photo",new byte[]{1,2}).header("Authorization",admin))
       .andExpect(status().isBadRequest());
-    mvc.perform(multipart(url).file(data(row)).file("photo",image.toByteArray()).header("Authorization",admin))
+    mvc.perform(multipart(url).file(data(row.replace("{","{\"location\":\"South Extension\",\"allocatedBy\":\"Allocator\","))).file("photo",image.toByteArray()).header("Authorization",admin))
       .andExpect(status().isOk()).andExpect(jsonPath("$.serial").value(1));
     mvc.perform(multipart(url).file(data(row.replace("{","{\"serial\":1,\"revision\":1,"))).header("Authorization",asm))
       .andExpect(status().isOk());
+    mvc.perform(get(url).param("year","2026").header("Authorization",admin))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].location").value("South Extension"))
+      .andExpect(jsonPath("$.rows[0].allocatedBy").value("Allocator"));
     mvc.perform(get(url+"/1/photo").header("Authorization",other)).andExpect(status().isNotFound());
     mvc.perform(get(url+"/1/photo").header("Authorization",asm)).andExpect(status().isOk()).andExpect(content().contentType("image/jpeg"));
     mvc.perform(delete(url+"/masters").contentType("application/json").content(brand).header("Authorization",owner)).andExpect(status().isConflict());
@@ -184,5 +193,21 @@ class FieldTrackerTest {
     mvc.perform(multipart(url).file(data(row.replace("{","{\"serial\":1,\"revision\":2,\"removePhoto\":true,"))).header("Authorization",asm))
       .andExpect(status().isOk());
     mvc.perform(get(url+"/1/photo").header("Authorization",admin)).andExpect(status().isNotFound());
+  }
+
+  @Test void typedOutletIsRegisteredAndReusedWithoutCaseDuplicates() throws Exception {
+    String url=path+"visibility";
+    mvc.perform(post(url+"/masters").contentType("application/json").content("{\"type\":\"brand\",\"name\":\"Barilla\"}")
+      .header("Authorization",admin)).andExpect(status().isOk());
+    String row="""
+        {"asmId":"one","city":"Thane, Maharashtra","start":"2026-12-01","end":"2027-01-31",
+        "brand":"Barilla","store":"New Outlet","displayType":"FSU","status":"Planned","createOutlet":true}
+        """;
+    mvc.perform(multipart(url).file(data(row)).header("Authorization",asm)).andExpect(status().isOk());
+    mvc.perform(multipart(url).file(data(row.replace("New Outlet","new outlet"))).header("Authorization",asm)).andExpect(status().isOk());
+    mvc.perform(get(url).param("year","2027").header("Authorization",admin)).andExpect(status().isOk())
+      .andExpect(jsonPath("$.masters.stores.length()").value(1))
+      .andExpect(jsonPath("$.rows[0].store").value("New Outlet"))
+      .andExpect(jsonPath("$.rows[1].store").value("New Outlet"));
   }
 }

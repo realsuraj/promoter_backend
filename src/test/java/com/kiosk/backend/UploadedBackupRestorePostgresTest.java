@@ -27,20 +27,29 @@ import static org.mockito.Mockito.mock;
 class UploadedBackupRestorePostgresTest {
   @TempDir Path work;
 
-  @Test
+  @org.junit.jupiter.params.ParameterizedTest
+  @org.junit.jupiter.params.provider.ValueSource(strings = {"41", "44", "latest"})
   @EnabledIfEnvironmentVariable(named="KIOSK_NATIVE_RESTORE_TEST", matches="true")
-  void createsAndRestoresNativePostgresDumpAcrossSchemas() throws Exception {
+  void createsAndRestoresNativePostgresDumpAcrossSchemas(String version) throws Exception {
     String sourceSchema = "native_source", targetSchema = "native_target";
     try (var sourceDatabase = new PostgresTestDatabase(sourceSchema);
          var targetDatabase = new PostgresTestDatabase(targetSchema)) {
       var source = sourceDatabase.dataSource();
       var target = targetDatabase.dataSource();
-      Flyway.configure().dataSource(source).schemas(sourceSchema).defaultSchema(sourceSchema).load().migrate();
+      Flyway.configure().dataSource(source).schemas(sourceSchema).defaultSchema(sourceSchema).target(version).load().migrate();
       Flyway.configure().dataSource(target).schemas(targetSchema).defaultSchema(targetSchema).load().migrate();
       var sourceDb = new JdbcTemplate(source);
       var targetDb = new JdbcTemplate(target);
       seed(sourceDb, "native-owner", "native-kiosk", 42);
       seed(targetDb, "old-owner", "old-kiosk", 7);
+      if (version.equals("44")) {
+        sourceDb.execute("CREATE TABLE retired_table (id int)");
+        sourceDb.execute("CREATE TABLE changed_table (old_field text, label text, id int)");
+        sourceDb.update("INSERT INTO changed_table VALUES ('ignore', ?, 3)", "a\tb\nc");
+        targetDb.execute("CREATE TABLE changed_table (id int, added int NOT NULL DEFAULT 15, label text)");
+        targetDb.execute("CREATE TABLE new_table (id serial primary key)");
+        targetDb.execute("INSERT INTO new_table DEFAULT VALUES");
+      }
       sourceDb.update("INSERT INTO uploaded_backup(filename, uploaded_by, archive) VALUES ('older.zip', 'native-owner', ?)", new byte[]{1});
       sourceDb.execute("CREATE TABLE public.unrelated (id integer)");
       byte[] bytes;
@@ -82,6 +91,11 @@ class UploadedBackupRestorePostgresTest {
       var result = transaction.execute(status -> restore(service, actor, file));
       assertNotNull(result);
       assertEquals("native-owner", result.restoredAdmin());
+      if (version.equals("44")) {
+        assertEquals("a\tb\nc", targetDb.queryForObject("SELECT label FROM changed_table WHERE id=3 AND added=15", String.class));
+        assertEquals(1, targetDb.queryForObject("SELECT id FROM new_table", Integer.class));
+        assertEquals(2, targetDb.queryForObject("INSERT INTO new_table DEFAULT VALUES RETURNING id", Integer.class));
+      }
       assertEquals(42, targetDb.queryForObject("SELECT stock FROM product_location_stock WHERE location_id='native-kiosk'", Integer.class));
       assertEquals(0, targetDb.queryForObject("SELECT count(*) FROM locations WHERE id='old-kiosk'", Integer.class));
       assertTrue(onlySql(work.resolve("backups/recovery").resolve(result.safetyFilename())).contains("old-kiosk"));

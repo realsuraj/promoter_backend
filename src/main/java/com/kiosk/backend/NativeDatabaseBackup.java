@@ -72,14 +72,18 @@ final class NativeDatabaseBackup {
     return backup;
   }
 
-  String version() {
-    return version;
-  }
+  private record Plan(String command, boolean[] keep) {}
 
   void restore(Path script, Connection connection, String schema) throws IOException, SQLException {
     var tables = BackupDatabase.tables(connection, schema);
     var sequences = BackupDatabase.sequences(connection, schema);
-    var copyCommands = new HashMap<Relation, String>();
+    var copyCommands = new HashMap<Relation, Plan>();
+    var preserved = new ArrayList<String>();
+    for (String core : List.of("app_users", "super_admins", "locations", "products")) {
+      if (!sourceTables.containsKey(sourceRelation(tables.get(core), schema))) {
+        throw new IOException("Missing core UDI table: " + core);
+      }
+    }
     try (var columns = connection.prepareStatement("""
         SELECT attname FROM pg_attribute
         WHERE attrelid = to_regclass(?) AND attnum > 0 AND NOT attisdropped AND attgenerated = ''
@@ -92,23 +96,40 @@ final class NativeDatabaseBackup {
         try (var rows = columns.executeQuery()) {
           while (rows.next()) expected.add(rows.getString(1));
         }
-        if (!expected.equals(sourceTables.get(source))) {
-          throw new IOException("Dump tables or columns do not match this server.");
+        var incoming = sourceTables.get(source);
+        if (incoming == null) {
+          // TRUNCATE must cover the entire FK graph. Retain target-only tables in this transaction.
+          var temp = BackupDatabase.quote("udi_preserved_" + preserved.size());
+          var names = expected.stream().map(BackupDatabase::quote).toList();
+          String list = String.join(", ", names);
+          try (var statement = connection.createStatement()) {
+            statement.execute("CREATE TEMP TABLE " + temp + " ON COMMIT DROP AS SELECT " + list + " FROM " + target);
+          }
+          preserved.add("INSERT INTO " + target + " (" + list + ") OVERRIDING SYSTEM VALUE SELECT * FROM pg_temp." + temp);
+          continue;
         }
-        copyCommands.put(source, SqlDatabaseBackup.copyFrom(target));
+        var shared = new ArrayList<String>();
+        boolean[] keep = new boolean[incoming.size()];
+        for (int i = 0; i < incoming.size(); i++) {
+          String name = incoming.get(i);
+          keep[i] = expected.contains(name);
+          if (keep[i]) shared.add(BackupDatabase.quote(name));
+        }
+        if (shared.isEmpty()) throw new IOException("No compatible columns in " + target);
+        String command = SqlDatabaseBackup.copyFrom(target + " (" + String.join(", ", shared) + ")");
+        copyCommands.put(source, new Plan(command, shared.size() == incoming.size() ? null : keep));
       }
     }
-    var extra = new HashSet<>(sourceTables.keySet());
-    extra.removeAll(copyCommands.keySet());
-    extra.remove(new Relation(sourceSchema, "uploaded_backup"));
-    extra.remove(new Relation(sourceSchema, "flyway_schema_history"));
-    if (!extra.isEmpty()) throw new IOException("The dump contains unexpected database tables.");
-
     var metadata = new Properties();
-    for (var sequence : sequences.entrySet()) {
+    var iterator = sequences.entrySet().iterator();
+    while (iterator.hasNext()) {
+      var sequence = iterator.next();
       var target = sequence.getValue();
       var source = sourceSequences.get(sourceRelation(target.qualifiedName(), schema));
-      if (source == null) throw new IOException("The dump is missing database sequence values.");
+      if (source == null) {
+        iterator.remove();
+        continue;
+      }
       long next;
       try {
         next = source.called() ? Math.addExact(source.value(), target.increment()) : source.value();
@@ -117,18 +138,26 @@ final class NativeDatabaseBackup {
       }
       metadata.setProperty("sequence." + sequence.getKey(), Long.toString(next));
     }
-    BackupRestore.restoreTables(connection, tables, sequences, metadata,
-        copy -> scan(script, copy, copyCommands));
+    BackupRestore.restoreTables(connection, tables, sequences, metadata, copy -> {
+      try (var statement = connection.createStatement()) {
+        for (String insert : preserved) statement.execute(insert);
+      }
+      scan(script, copy, copyCommands);
+    });
   }
 
   private Relation sourceRelation(String qualifiedTarget, String targetSchema) throws IOException {
     var match = RELATION.matcher(qualifiedTarget);
     if (!match.matches()) throw new IOException("Unexpected database relation.");
     var relation = relation(match.group(1), match.group(2));
-    return relation.schema().equals(targetSchema) ? new Relation(sourceSchema, relation.name()) : relation;
+    if (relation.schema().equals(targetSchema)) return new Relation(sourceSchema, relation.name());
+    // V42 moved existing operations tables and their owned sequences out of the primary schema.
+    if (relation.schema().equals("operations") && !sourceTables.containsKey(relation)
+        && !sourceSequences.containsKey(relation)) return new Relation(sourceSchema, relation.name());
+    return relation;
   }
 
-  private void scan(Path script, CopyManager copy, Map<Relation, String> commands) throws IOException, SQLException {
+  private void scan(Path script, CopyManager copy, Map<Relation, Plan> commands) throws IOException, SQLException {
     boolean utf8 = false;
     try (var sql = Files.newBufferedReader(script)) {
       for (String line; (line = sql.readLine()) != null; ) {
@@ -143,10 +172,15 @@ final class NativeDatabaseBackup {
         if (utf8 && table.matches()) {
           var relation = relation(table.group(1), table.group(2));
           if (copy != null) {
-            SqlDatabaseBackup.readRows(sql, copy, commands.get(relation));
+            var plan = commands.get(relation);
+            if (plan == null) SqlDatabaseBackup.readRows(sql, null, null);
+            else SqlDatabaseBackup.readRows(sql, copy, plan.command(), plan.keep());
             continue;
           }
-          var columns = Arrays.stream(table.group(3).split(", ")).map(NativeDatabaseBackup::unquote).toList();
+          var names = table.group(3).split(", ", -1);
+          for (String name : names) if (!name.matches(IDENTIFIER)) throw new IOException("Invalid dump column.");
+          var columns = Arrays.stream(names).map(NativeDatabaseBackup::unquote).toList();
+          if (new HashSet<>(columns).size() != columns.size()) throw new IOException("Duplicate dump column.");
           if (sourceTables.putIfAbsent(relation, columns) != null) throw new IOException("Duplicate table data in dump.");
           if (relation.name().equals("flyway_schema_history")) {
             readHistory(sql, relation, columns);

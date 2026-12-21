@@ -79,10 +79,15 @@ final class SqlDatabaseBackup {
   }
 
   static void readRows(BufferedReader sql, CopyManager copy, String command) throws IOException, SQLException {
+    readRows(sql, copy, command, null);
+  }
+
+  static void readRows(BufferedReader sql, CopyManager copy, String command, boolean[] keep) throws IOException, SQLException {
     var operation = command == null ? null : copy.copyIn(command);
     try {
       for (String row; !"\\.".equals(row = requiredLine(sql)); ) {
         if (operation != null) {
+          if (keep != null) row = project(row, keep);
           byte[] bytes = (row + "\n").getBytes(StandardCharsets.UTF_8);
           operation.writeToCopy(bytes, 0, bytes.length);
         }
@@ -91,6 +96,15 @@ final class SqlDatabaseBackup {
     } finally {
       if (operation != null && operation.isActive()) operation.cancelCopy();
     }
+  }
+
+  // COPY text escapes tabs and line breaks within values. Preserve all escapes and NULL markers.
+  static String project(String row, boolean[] keep) throws IOException {
+    String[] fields = row.split("\t", -1);
+    if (fields.length != keep.length) throw new IOException("Incorrect number of fields in dump row.");
+    var result = new java.util.StringJoiner("\t");
+    for (int i = 0; i < keep.length; i++) if (keep[i]) result.add(fields[i]);
+    return result.toString();
   }
 
   private static boolean matchesTarget(String schema, String table, String sourceSchema, String targetSchema, String target) {

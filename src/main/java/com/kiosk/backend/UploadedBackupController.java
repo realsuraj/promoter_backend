@@ -170,6 +170,9 @@ final class UploadedBackupController {
                 %s
                 <section>
                   <p>Restoring replaces database records and ends all sessions. A recovery backup is created first.</p>
+                  <p>PostgreSQL .dump files can come from another app version. Matching tables are replaced using shared column names.
+                  Extra fields are ignored. New columns use defaults or null, and tables absent from the dump retain their data.
+                  Incompatible required values or relationships cancel the restore.</p>
                   <form id="restore-form" action="%s" method="post" enctype="multipart/form-data">
                     <input type="hidden" name="csrf" value="%s">
                     <label for="archive">Database backup file</label>

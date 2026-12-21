@@ -9,6 +9,10 @@ import java.util.*;
 final class AttendanceDayRepository {
   private final JdbcTemplate db;
   AttendanceDayRepository(JdbcTemplate db) { this.db=db; }
+  boolean resetSince(String dayId,LocalDateTime punchedAt) {
+    var resets=db.queryForList("SELECT reset_at FROM attendance_days WHERE id=? FOR UPDATE",Timestamp.class,dayId);
+    return !resets.isEmpty() && resets.get(0)!=null && !punchedAt.isAfter(resets.get(0).toLocalDateTime());
+  }
 
   String ensure(String promoterId,Instant at,Map<String,Object> assignment) {
     var schedule=new ShiftSchedule(LocationEvidenceService.time(assignment.get("shiftStart")),

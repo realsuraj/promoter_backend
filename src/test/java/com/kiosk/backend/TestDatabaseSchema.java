@@ -41,6 +41,9 @@ final class TestDatabaseSchema {
     String intervalHistory=new ClassPathResource("db/migration/V19__attendance_interval_history.sql").getContentAsString(StandardCharsets.UTF_8)
         .replaceAll("(?s)-- POSTGRESQL_BACKFILL_START.*?-- POSTGRESQL_BACKFILL_END", "");
     new ResourceDatabasePopulator(new ByteArrayResource(intervalHistory.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String resets=new ClassPathResource("db/migration/V48__attendance_resets.sql").getContentAsString(StandardCharsets.UTF_8)
+        .replace("operations.attendance_days", "attendance_days").split(";",2)[0]+";";
+    new ResourceDatabasePopulator(new ByteArrayResource(resets.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 
   static void populateBeforeSuperAdmin(DataSource source) throws IOException {

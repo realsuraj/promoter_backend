@@ -216,10 +216,24 @@ class AttendanceDayTest {
     assertEquals(new AttendanceDayService.DeletedEvidence(0,0),service.deleteEvidence("p",day));
     assertTrue(service.days(day,day,"p").isEmpty());
     assertEquals(1,service.detail("p",day.plusDays(1)).get("sampleCount"));
-    sample("p","2026-12-11T09:30:30Z",19.076,5,false,3);
-    var updated=service.detail("p",day);
-    assertEquals(1,updated.get("sampleCount"));
-    assertEquals(List.of(),updated.get("presenceReports"));
+    assertEquals("ATTENDANCE_DELETED",sample("p","2026-12-11T09:30:30Z",19.076,5,false,3).get("status"));
+    assertTrue(service.days(day,day,"p").isEmpty());
+  }
+
+  @Test void deletedPunchCannotUploadAgainButNewPunchCanStartOnSameDay() {
+    preparePresence();
+    var punches=new PromoterPunches(db);
+    assertTrue(punches.save("p",Map.of("presenceId","old","locationId","kiosk","checkedInAt","2026-12-11T09:00:00Z")));
+    var service=at("2026-12-11T10:00:00Z");
+    assertEquals(1,service.deleteEvidence("p",day).punches());
+    assertEquals("ATTENDANCE_DELETED",evidence.record("p",Map.of("eventId","old-fix","deviceId","phone","sequence",1,
+        "latitude",19.076,"longitude",72.8777,"accuracyMeters",5,"capturedAt","2026-12-11T10:10:00Z",
+        "punchedAt","2026-12-11T09:00:00Z","source","GPS")).get("status"));
+    assertTrue(punches.save("p",Map.of("presenceId","late-old","locationId","kiosk","checkedInAt","2026-12-11T09:30:00Z")));
+    assertTrue(service.days(day,day,"p").isEmpty());
+    assertTrue(punches.save("p",Map.of("presenceId","new","locationId","kiosk","checkedInAt","2026-12-11T10:01:00Z")));
+    var fresh=at("2026-12-11T11:00:00Z").detail("p",day);
+    assertEquals("2026-12-11T10:01:00Z",fresh.get("firstPunchInAt"));
   }
 
   @Test void gpsAccuracyDoesNotBlockInRangeFixes() {

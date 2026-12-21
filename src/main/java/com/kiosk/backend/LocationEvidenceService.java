@@ -46,16 +46,22 @@ class LocationEvidenceService {
     return results;
   }
 
-  Map<String,Object> record(String promoterId,Map<String,?> event) { return record(promoterId,event,null); }
+  Map<String,Object> record(String promoterId,Map<String,?> event) { return record(promoterId,event,null,false); }
 
   Map<String, Object> record(String promoterId, Map<String, ?> event,Map<String,Object> issued) {
+    return record(promoterId,event,issued,true);
+  }
+
+  private Map<String,Object> record(String promoterId,Map<String,?> event,Map<String,Object> issued,boolean imported) {
     String eventId = required(event.get("eventId"), "event ID", 36);
     String deviceId = required(event.get("deviceId"), "device ID", 120);
     long sequence = integer(event.get("sequence"), "sequence");
     if (sequence < 1) throw invalid("Sequence must be positive.");
-    var existing = database.queryForList("SELECT promoter_id,status FROM location_events WHERE event_id=?", eventId);
+    var existing = database.queryForList("SELECT promoter_id,status,deleted_at FROM location_events WHERE event_id=?", eventId);
     if (!existing.isEmpty()) {
       if (!promoterId.equals(existing.get(0).get("promoter_id"))) throw invalid("Event ID belongs to another promoter.");
+      if(!imported && existing.get(0).get("deleted_at")!=null)
+        return Map.of("eventId",eventId,"status","ATTENDANCE_DELETED");
       if (event.get("punchedAt") != null) savePunchTime(promoterId,event);
       boolean enriched = applyDeviceKiosk(promoterId,eventId,event.get("targetLocation"));
       return Map.of("eventId",eventId,"status",enriched ? DEVICE_KIOSK_REPORTED : existing.get(0).get("status"));
@@ -102,6 +108,8 @@ class LocationEvidenceService {
     LocalDateTime punchedAt = event.get("punchedAt") == null ? null : validatedPunchTime(event.get("punchedAt"),capturedAt);
     Instant workDayAt = punchedAt == null ? capturedInstant : punchedAt.toInstant(ZoneOffset.UTC);
     String attendanceDay=new AttendanceDayRepository(database).ensure(promoterId,workDayAt,promoter);
+    if(!imported && new AttendanceDayRepository(database).resetSince(attendanceDay,punchedAt==null ? capturedAt : punchedAt))
+      return Map.of("eventId",eventId,"status","ATTENDANCE_DELETED");
     if(issued!=null && event.get("attendanceDayId")!=null && !attendanceDay.equals(event.get("attendanceDayId")))
       throw invalid("GPS event does not match its attendance day.");
     try {
