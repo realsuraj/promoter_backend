@@ -25,7 +25,7 @@ class AdminSessionController {
       @RequestBody Map<String,String> body,
       @CookieValue(name=COOKIE,required=false) String previous) {
     sameSite(request);
-    var result = tokens.login(body.getOrDefault("username",body.get("login")),body.get("password"));
+    var result = tokens.login(Objects.toString(body.getOrDefault("username",body.get("login")), "").strip(),body.get("password"));
     requireAdmin(result);
     tokens.logout(previous);
     var user = (Map<?,?>) result.get("user");

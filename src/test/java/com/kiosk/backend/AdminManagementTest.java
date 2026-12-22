@@ -40,7 +40,9 @@ class AdminManagementTest {
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V3__super_admin.sql"),new ClassPathResource("db/migration/V4__attendance_assignment_snapshots.sql")).execute(source);
     TestDatabaseSchema.populateAttendanceDays(source);
     TestDatabaseSchema.populateInventoryAudit(source);
-    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__manager_roles.sql")).execute(source);
+    new ResourceDatabasePopulator(new ClassPathResource("db/migration/V29__manager_roles.sql"),
+        new ClassPathResource("db/migration/V34__finance_role.sql"),
+        new ClassPathResource("db/migration/V46__field_profiles.sql")).execute(source);
     tokens=new TokenService("super-admin-tests-stable-signing-key-32-characters",db,encoder);
     mvc=MockMvcBuilders.standaloneSetup(new AdminManagementController(db,encoder,mock(AuditEvents.class),tokens),new AdminSessionController(tokens,new AuditEvents(db,mapper)),
         new ApiController(db,tokens,encoder,new LocationEvidenceService(db),mock(AuditEvents.class)),
@@ -182,6 +184,39 @@ class AdminManagementTest {
     assertEquals("SUPER_ADMIN",((Map<?,?>)refreshed.get("user")).get("role"));
     db.update("DELETE FROM super_admins");
     assertNull(tokens.verify(refreshed.get("accessToken").toString()));
+  }
+
+  @Test void financeAndFieldAccountsCanSignInAndFinancePasswordCanBeReset() throws Exception {
+    String owner = bearer("suraj");
+    for (String role : new String[]{"FINANCE", "ASM", "HO", "BRAND_MANAGER"}) {
+      String login = role.toLowerCase();
+      var created = mvc.perform(post("/api/v1/admin/admins").header("Authorization", owner)
+          .contentType(MediaType.APPLICATION_JSON).content(mapper.writeValueAsString(Map.of(
+              "login", login, "name", role, "password", PASSWORD, "role", role))))
+          .andExpect(status().isOk()).andReturn().getResponse();
+      var response = mvc.perform(post("/api/v1/auth/admin/login").contentType(MediaType.APPLICATION_JSON)
+          .content(mapper.writeValueAsString(Map.of("username", " " + login + " ", "password", PASSWORD))))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value(role)).andReturn().getResponse();
+      assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM audit_events WHERE actor_role=? AND action='SIGN_IN'", Integer.class, role));
+      var cookie = response.getCookie(AdminSessionController.COOKIE);
+      mvc.perform(post("/api/v1/auth/admin/refresh").cookie(cookie).contentType(MediaType.APPLICATION_JSON).content("{}"))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value(role));
+      String auth = "Bearer " + mapper.readTree(response.getContentAsString()).get("accessToken").asText();
+      mvc.perform(get("/api/v1/admin/admins").header("Authorization", auth)).andExpect(status().isForbidden());
+      if (role.equals("FINANCE")) {
+        String id = mapper.readTree(created.getContentAsString()).get("id").asText();
+        mvc.perform(patch("/api/v1/admin/admins/" + id + "/password").header("Authorization", auth)
+            .contentType(MediaType.APPLICATION_JSON).content("{\"password\":\"new-finance-password\"}"))
+            .andExpect(status().isForbidden());
+        mvc.perform(patch("/api/v1/admin/admins/" + id + "/password").header("Authorization", owner)
+            .contentType(MediaType.APPLICATION_JSON).content("{\"password\":\"new-finance-password\"}"))
+            .andExpect(status().isNoContent());
+        assertNull(tokens.verify(auth.substring(7)));
+        mvc.perform(post("/api/v1/auth/admin/login").contentType(MediaType.APPLICATION_JSON)
+            .content("{\"username\":\"finance\",\"password\":\"new-finance-password\"}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.user.role").value("FINANCE"));
+      }
+    }
   }
 
   @Test void configuredSurajBootstrapCreatesTheOwnerOnceWithoutResettingCredentials() throws Exception {
