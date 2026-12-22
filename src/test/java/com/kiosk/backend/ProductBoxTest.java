@@ -83,6 +83,35 @@ class ProductBoxTest {
     assertEquals(5, database.queryForObject("SELECT minimum_stock FROM products WHERE id='pack'", Integer.class));
   }
 
+  @Test void setsAndRemovesLocationMinimumsWithoutChangingDefaults() throws Exception {
+    database.update("INSERT INTO locations(id,name) VALUES('north','North'),('south','South')");
+    database.update("""
+        INSERT INTO products(id,sku,name,price,units_per_carton,minimum_stock,back_office_minimum_stock)
+        VALUES('pack','PACK','Pack',20,10,5,20)
+        """);
+    String path = PRODUCTS + "/pack/minimum-stock";
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"locationId":"north","minimumStock":0,"backOfficeMinimumStock":25}
+                """))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.minimumStock").value(5))
+        .andExpect(jsonPath("$.backOfficeMinimumStock").value(20))
+        .andExpect(jsonPath("$.locationStocks[0].minimumOverrides.minimumStock").value(0))
+        .andExpect(jsonPath("$.locationStocks[0].minimumOverrides.backOfficeMinimumStock").value(25))
+        .andExpect(jsonPath("$.locationStocks[1].minimumOverrides").isEmpty());
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"locationId":"north","minimumStock":null}
+                """))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.locationStocks[0].minimumOverrides.minimumStock").doesNotExist())
+        .andExpect(jsonPath("$.locationStocks[0].minimumOverrides.backOfficeMinimumStock").value(25));
+    mvc.perform(patch(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"locationId":"unknown","minimumStock":1}
+                """))
+        .andExpect(status().isBadRequest());
+  }
+
   @Test void configuresAnExistingProductForBackOfficeInventory() throws Exception {
     database.update("INSERT INTO locations(id,name) VALUES('kiosk','Kiosk')");
     var created = mvc.perform(post(PRODUCTS).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
@@ -115,6 +144,30 @@ class ProductBoxTest {
         .andExpect(jsonPath("$[0].locationIds[0]").value("kiosk"));
     mvc.perform(get(INVENTORY).requestAttr("principal", ADMIN))
         .andExpect(status().isOk()).andExpect(jsonPath("$.stocks").isEmpty());
+  }
+
+  @Test void savesCartonSizeAndLocationStockTogether() throws Exception {
+    database.update("INSERT INTO locations(id,name) VALUES('north','North')");
+    database.update("INSERT INTO products(id,sku,name,price,units_per_carton) VALUES('pack','PACK','Pack',20,10)");
+    database.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('north','pack',3,2)");
+    String path = INVENTORY + "/locations/north/products/pack/stock";
+    mvc.perform(put(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON)
+            .content("""
+                {"boxes":4,"expectedBoxes":2,"pcs":5,"expectedPcs":2,"unitsPerBox":12,"expectedUnitsPerBox":10}
+                """))
+        .andExpect(status().isConflict());
+    assertEquals(10, database.queryForObject("SELECT units_per_carton FROM products WHERE id='pack'", Integer.class));
+
+    String update = """
+        {"boxes":4,"expectedBoxes":3,"pcs":5,"expectedPcs":2,"unitsPerBox":12,"expectedUnitsPerBox":10}
+        """;
+    for (int attempt = 0; attempt < 2; attempt++) {
+      mvc.perform(put(path).requestAttr("principal", ADMIN).contentType(MediaType.APPLICATION_JSON).content(update))
+          .andExpect(status().isOk());
+    }
+    assertEquals(12, database.queryForObject("SELECT units_per_carton FROM products WHERE id='pack'", Integer.class));
+    assertEquals(4, database.queryForObject("SELECT cartons FROM back_office_location_stock WHERE product_id='pack'", Integer.class));
+    assertEquals(5, database.queryForObject("SELECT pcs FROM back_office_location_stock WHERE product_id='pack'", Integer.class));
   }
 
   @Test void editsBoxSizeWithoutChangingStockOrCompletedTransfers() throws Exception {

@@ -125,6 +125,21 @@ class NotificationJobsTest {
   }
 
   @Test
+  void stockAlertsUseLocationOverridesInEachArea() {
+    db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
+    db.update("UPDATE products SET back_office_minimum_stock=0 WHERE id='mini'");
+    db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',0)");
+    db.update("""
+        INSERT INTO product_location_stock_minimums(product_id,location_id,area,minimum_stock)
+        VALUES('mini','market','KIOSK',0),('mini','market','BACK_OFFICE',10)
+        """);
+    jobs.deliver(REPORT_TIME);
+    verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"),
+        contains("Market | Back office | Mini (MINI) | 0 minis available, minimum 10"));
+    assertEquals("BACK_OFFICE", db.queryForObject("SELECT area FROM notification_low_stock", String.class));
+  }
+
+  @Test
   void stockAlertsRetryFailuresAndRearmAfterRecovery() {
     db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
     db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',0)");

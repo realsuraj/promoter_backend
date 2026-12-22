@@ -368,7 +368,7 @@ class ApiController {
                p.price,p.status,p.product_type AS "productType"
         FROM products p LEFT JOIN product_categories c ON c.id=p.category_id
         """;
-    var products = productId == null ? all(query+" ORDER BY p.name,p.id") : all(query+" WHERE p.id=?",productId);
+    var products = productId == null ? all(query+ProductPricingService.CATALOG_ORDER) : all(query+" WHERE p.id=?",productId);
     var locations = all("SELECT id,name FROM locations ORDER BY name");
     var availableLocations = new HashMap<String,List<String>>();
     String assignmentQuery = "SELECT product_id,location_id FROM product_available_locations";
@@ -383,6 +383,14 @@ class ApiController {
       balances.computeIfAbsent(row.get("product_id").toString(), k -> new HashMap<>())
           .put(row.get("location_id").toString(), ((Number)row.get("stock")).intValue());
     }
+    var minimums = new HashMap<Object,Map<Object,Map<String,Integer>>>();
+    String minimumQuery = "SELECT product_id,location_id,area,minimum_stock FROM product_location_stock_minimums";
+    for (var row : productId == null ? all(minimumQuery) : all(minimumQuery+" WHERE product_id=?",productId)) {
+      minimums.computeIfAbsent(row.get("product_id"), key -> new HashMap<>())
+          .computeIfAbsent(row.get("location_id"), key -> new HashMap<>())
+          .put("KIOSK".equals(row.get("area")) ? "minimumStock" : "backOfficeMinimumStock",
+              ((Number) row.get("minimum_stock")).intValue());
+    }
     for (var product : products) {
       var stock = balances.getOrDefault(product.get("id"), Map.of());
       var locationIds = Boolean.TRUE.equals(product.remove("available_at_all_locations")) ? null
@@ -394,7 +402,9 @@ class ApiController {
         String id = location.get("id").toString();
         if (locationIds != null && !locationIds.contains(id)) continue;
         int quantity = stock.getOrDefault(id,0);
-        rows.add(Map.of("locationId",id,"locationName",location.get("name"),"stock",quantity,"recorded",stock.containsKey(id)));
+        var overrides = minimums.getOrDefault(product.get("id"), Map.of()).getOrDefault(id, Map.of());
+        rows.add(Map.of("locationId",id,"locationName",location.get("name"),"stock",quantity,
+            "recorded",stock.containsKey(id),"minimumOverrides",overrides));
         summary.add(location.get("name") + ": " + (stock.containsKey(id) ? quantity : "Not entered"));
       }
       product.put("stock", stock.values().stream().mapToLong(Integer::longValue).sum());
@@ -701,6 +711,47 @@ class ApiController {
                total_minimum_stock AS "totalMinimumStock"
         FROM products WHERE id=? FOR UPDATE
         """,id);
+    if (body.containsKey("locationId")) {
+      String locationId = body.get("locationId") instanceof String location ? location : "";
+      if (all("""
+          SELECT 1 FROM locations l JOIN products p ON p.id=? WHERE l.id=?
+          AND (p.available_at_all_locations OR EXISTS (
+            SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=l.id
+          ))
+          """,id,locationId).isEmpty())
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a location where the product is available.");
+      var areas = Map.of("minimumStock","KIOSK","backOfficeMinimumStock","BACK_OFFICE");
+      if (body.containsKey("totalMinimumStock") || areas.keySet().stream().noneMatch(body::containsKey))
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide a kiosk or back-office minimum.");
+      var previous = new HashMap<String,Object>();
+      var updated = new HashMap<String,Object>();
+      for (var entry : areas.entrySet()) {
+        String key = entry.getKey();
+        if (!body.containsKey(key)) continue;
+        String area = entry.getValue();
+        var existing = all("""
+            SELECT minimum_stock FROM product_location_stock_minimums WHERE product_id=? AND location_id=? AND area=?
+            """,id,locationId,area);
+        previous.put(key, existing.isEmpty() ? "Default" : existing.get(0).get("minimum_stock"));
+        Object value = body.get(key);
+        if (value == null) {
+          db.update("DELETE FROM product_location_stock_minimums WHERE product_id=? AND location_id=? AND area=?",id,locationId,area);
+          updated.put(key,"Default");
+        } else {
+          int minimum = stockValue(value);
+          if (existing.isEmpty())
+            db.update("INSERT INTO product_location_stock_minimums(product_id,location_id,area,minimum_stock) VALUES (?,?,?,?)",
+                id,locationId,area,minimum);
+          else
+            db.update("UPDATE product_location_stock_minimums SET minimum_stock=? WHERE product_id=? AND location_id=? AND area=?",
+                minimum,id,locationId,area);
+          updated.put(key,minimum);
+        }
+      }
+      var product = adminProduct(id);
+      audit.change(actor,UPDATE,INVENTORY,id,product.get("name").toString(),previous,updated,Map.of("locationId",locationId));
+      return product;
+    }
     if (before.keySet().stream().noneMatch(body::containsKey))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide a stock minimum to update.");
     int kiosk = body.containsKey("minimumStock") ? stockValue(body.get("minimumStock")) : (int) before.get("minimumStock");

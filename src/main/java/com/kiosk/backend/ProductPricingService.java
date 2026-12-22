@@ -12,6 +12,8 @@ import java.util.*;
 
 /** Parent products own a price and unit count; child products can belong to many parents. */
 final class ProductPricingService {
+  static final String CATALOG_ORDER =
+      " ORDER BY CASE WHEN p.product_role='CHILD' THEN 0 ELSE 1 END,LOWER(p.name),p.id";
   static final String AVAILABLE_AT_LOCATION = """
       (p.available_at_all_locations OR EXISTS (
         SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=?
@@ -29,7 +31,7 @@ final class ProductPricingService {
             WHERE link.parent_id=p.id AND child.status='Active' AND child.product_type='SALE') AS "requiresChildren"
         FROM products p LEFT JOIN product_location_stock s ON s.product_id=p.id AND s.location_id=?
         WHERE p.status='Active' AND p.product_type='SALE' AND
-        """ + AVAILABLE_AT_LOCATION + " ORDER BY LOWER(p.name),p.id", location, location);
+        """ + AVAILABLE_AT_LOCATION + CATALOG_ORDER, location, location);
     attachOptions(products);
     var parentsWithLocalChildren = new HashSet<>();
     for (var product : products) parentsWithLocalChildren.addAll((List<?>)product.get("parentIds"));

@@ -96,5 +96,8 @@ final class TestDatabaseSchema {
     String pcs = new ClassPathResource("db/migration/V50__rename_loose_stock_to_pcs.sql")
         .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
     new ResourceDatabasePopulator(new ByteArrayResource(pcs.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String minimums = new ClassPathResource("db/migration/V51__location_stock_minimums.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(minimums.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 }
