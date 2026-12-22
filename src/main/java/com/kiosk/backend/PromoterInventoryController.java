@@ -58,7 +58,7 @@ class PromoterInventoryController {
         LEFT JOIN product_location_stock k ON k.product_id=p.id AND k.location_id=?
         LEFT JOIN back_office_location_stock b ON b.product_id=p.id AND b.location_id=?
         WHERE p.status='Active' AND
-        """ + ProductPricingService.AVAILABLE_AT_LOCATION + " ORDER BY LOWER(p.name),p.id",
+        """ + ProductPricingService.AVAILABLE_AT_LOCATION + ProductPricingService.CATALOG_ORDER,
         locationId, locationId, locationId);
     return Map.of("locationId", locationId, "locationName", locationName(locationId),
         "mondayOnly", false, "canUpdate", true, "products", products);

@@ -28,7 +28,7 @@ class BackOfficeInventoryController {
 
   record BoxStock(BigDecimal boxes, BigDecimal expectedBoxes, @JsonAlias("looseMinis") BigDecimal pcs,
       @JsonAlias("expectedLooseMinis") BigDecimal expectedPcs,
-      BigDecimal expectedUnitsPerBox) {}
+      BigDecimal expectedUnitsPerBox, BigDecimal unitsPerBox) {}
   record BoxSize(BigDecimal unitsPerBox, BigDecimal expectedUnitsPerBox) {}
   record Transfer(String requestId, String locationId, String productId, BigDecimal boxes, BigDecimal expectedUnitsPerBox,
       @JsonAlias("looseUnits") BigDecimal pcs) {}
@@ -73,10 +73,14 @@ class BackOfficeInventoryController {
     int boxes = quantity(body.boxes(), 0, "Cartons");
     int expected = quantity(body.expectedBoxes(), 0, "Previous cartons");
     var product = lockProduct(productId);
+    Integer previousSize = (Integer) product.get("units_per_carton");
+    Integer requestedSize = body.unitsPerBox() == null ? previousSize : Integer.valueOf(quantity(body.unitsPerBox(), 1, "Units per carton"));
+    Integer expectedSize = body.expectedUnitsPerBox() == null ? null : quantity(body.expectedUnitsPerBox(), 1, "Expected units per carton");
     boolean editPcs = body.pcs() != null || body.expectedPcs() != null;
-    if (!editPcs || boxes > 0 || !"CHILD".equals(product.get("product_role"))) boxSize(product);
-    if (body.expectedUnitsPerBox() != null &&
-        !Objects.equals(product.get("units_per_carton"), quantity(body.expectedUnitsPerBox(), 1, "Expected units per carton"))) {
+    if (requestedSize == null && (!editPcs || boxes > 0 || !"CHILD".equals(product.get("product_role")))) boxSize(product);
+    boolean sizeChanged = !Objects.equals(previousSize, requestedSize);
+    boolean alreadySet = body.unitsPerBox() != null && !sizeChanged;
+    if ((body.unitsPerBox() != null || expectedSize != null) && !alreadySet && !Objects.equals(previousSize, expectedSize)) {
       throw conflict("The carton size changed. Refresh inventory and try again.");
     }
     String location = lockLocation(locationId);
@@ -85,13 +89,20 @@ class BackOfficeInventoryController {
     int loose = editPcs ? quantity(body.pcs(), 0, "Pcs") : before.pcs();
     int expectedPcs = editPcs ? quantity(body.expectedPcs(), 0, "Previous pieces") : before.pcs();
     var after = new BackOfficeBalance(boxes, loose);
-    if (after.equals(before)) return;
-    if (before.boxes() != expected || before.pcs() != expectedPcs) {
+    if (!after.equals(before) && (before.boxes() != expected || before.pcs() != expectedPcs)) {
       throw conflict("Stock changed. Refresh inventory and try again.");
     }
-    after.save(db, locationId, productId, before);
-    audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
-        before.auditFields(), after.auditFields(), Map.of("location", location));
+    if (sizeChanged) {
+      db.update("UPDATE products SET units_per_carton=? WHERE id=?", requestedSize, productId);
+      audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
+          previousSize == null ? Map.of() : Map.of("unitsPerBox", previousSize),
+          Map.of("unitsPerBox", requestedSize), Map.of());
+    }
+    if (!after.equals(before)) {
+      after.save(db, locationId, productId, before);
+      audit.change(actor, UPDATE, INVENTORY, productId, (String) product.get("name"),
+          before.auditFields(), after.auditFields(), Map.of("location", location));
+    }
   }
 
   @PostMapping("/transfers")

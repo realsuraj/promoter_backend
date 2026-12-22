@@ -192,9 +192,14 @@ class NotificationJobs {
     return db.query("""
         WITH tracked AS (
           SELECT l.id AS location_id,l.name AS location,p.id AS product_id,p.name AS product,p.sku,p.product_role,
-                 p.minimum_stock,p.back_office_minimum_stock,p.total_minimum_stock,p.units_per_carton
+                 COALESCE(km.minimum_stock,p.minimum_stock) AS minimum_stock,
+                 COALESCE(bm.minimum_stock,p.back_office_minimum_stock) AS back_office_minimum_stock,
+                 p.total_minimum_stock,p.units_per_carton
           FROM products p CROSS JOIN locations l
-          WHERE p.status='Active' AND (p.minimum_stock>0 OR p.back_office_minimum_stock>0 OR p.total_minimum_stock>0)
+          LEFT JOIN product_location_stock_minimums km ON km.product_id=p.id AND km.location_id=l.id AND km.area='KIOSK'
+          LEFT JOIN product_location_stock_minimums bm ON bm.product_id=p.id AND bm.location_id=l.id AND bm.area='BACK_OFFICE'
+          WHERE p.status='Active'
+            AND (COALESCE(km.minimum_stock,p.minimum_stock)>0 OR COALESCE(bm.minimum_stock,p.back_office_minimum_stock)>0 OR p.total_minimum_stock>0)
             AND (p.available_at_all_locations OR EXISTS (
               SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=l.id
             ))

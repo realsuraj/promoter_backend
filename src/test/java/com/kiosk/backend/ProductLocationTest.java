@@ -42,7 +42,7 @@ class ProductLocationTest {
     products.save("mini", Map.of("name", "Mini", "role", "CHILD", "parentIds", List.of("bag"),
         "locationIds", List.of("north")), true);
 
-    assertEquals(List.of("bag", "mini"), catalogIds("north"));
+    assertEquals(List.of("mini", "bag"), catalogIds("north"));
     assertEquals(List.of(), catalogIds("south"));
     assertEquals(2, products.mobileCatalog("north", List.of("bag")).size());
     assertThrows(IllegalArgumentException.class, () -> products.mobileCatalog("south", List.of("mini")));
