@@ -105,6 +105,24 @@ class PromoterPhotosController {
   record Issue(Photo photo, String mobile, String email, Instant resolvedAt, String resolvedBy, String resolution) {}
   record Resolution(String note) {}
 
+  @DeleteMapping("/admin/promoter-photos/{id}")
+  @ResponseStatus(HttpStatus.NO_CONTENT)
+  @Transactional
+  void delete(HttpServletRequest request, @PathVariable UUID id) {
+    var admin = actor(request);
+    if (!AccessRoles.isPromoterManager(admin.role())) throw forbidden();
+    var photo = find(id);
+    if (db.update("""
+        UPDATE promoter_photos SET deleted_at=CURRENT_TIMESTAMP, deleted_by=?
+        WHERE id=? AND deleted_at IS NULL
+        """, admin.id(), photo.id()) == 0) return;
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+      @Override public void afterCommit() {
+        files.discard(photo.kind(), id);
+      }
+    });
+  }
+
   @GetMapping("/admin/promoter-issues")
   List<Issue> issues(HttpServletRequest request, @RequestParam(defaultValue="false") boolean resolved,
                      @RequestParam(required=false) UUID before) {
@@ -119,7 +137,7 @@ class PromoterPhotosController {
     }
     return db.query("""
         SELECT f.*, p.mobile, p.email FROM promoter_photos f JOIN promoters p ON p.id=f.promoter_id
-        WHERE f.kind='ISSUE' AND f.resolved_at IS
+        WHERE f.kind='ISSUE' AND f.deleted_at IS NULL AND f.resolved_at IS
         """ + (resolved ? " NOT NULL" : " NULL") + cursor + " ORDER BY f.uploaded_at DESC,f.id DESC LIMIT 25",
         (row,i) -> new Issue(photo(row,i),row.getString("mobile"),row.getString("email"),
             readTime(row,"resolved_at"),row.getString("resolved_by"),row.getString("resolution")), args.toArray());
@@ -133,7 +151,7 @@ class PromoterPhotosController {
     if (note.isEmpty() || note.length()>500) throw invalid("Enter a resolution of up to 500 characters.");
     if (db.update("""
         UPDATE promoter_photos SET resolved_at=CURRENT_TIMESTAMP, resolved_by=?, resolution=?
-        WHERE id=? AND kind='ISSUE' AND resolved_at IS NULL
+        WHERE id=? AND kind='ISSUE' AND resolved_at IS NULL AND deleted_at IS NULL
         """,admin.id(),note,id.toString())==0)
       throw new ResponseStatusException(HttpStatus.CONFLICT,"Issue already resolved or unavailable. Refresh the list.");
     return Map.of("resolved",true);
@@ -155,7 +173,7 @@ class PromoterPhotosController {
   }
 
   private GalleryPage page(String kind, UUID before, String owner) {
-    var query = new StringBuilder("SELECT * FROM promoter_photos WHERE 1=1");
+    var query = new StringBuilder("SELECT * FROM promoter_photos WHERE deleted_at IS NULL");
     var args = new ArrayList<Object>();
     if (owner != null) {
       query.append(" AND promoter_id=?");
@@ -183,7 +201,9 @@ class PromoterPhotosController {
   ResponseEntity<Resource> image(HttpServletRequest request, @PathVariable UUID id,
                                  @RequestParam(defaultValue = "false") boolean thumbnail) {
     Principal actor = actor(request);
-    Photo photo = find(id);
+    Photo photo = db.query("SELECT * FROM promoter_photos WHERE id=? AND deleted_at IS NULL",
+        PromoterPhotosController::photo, id.toString()).stream().findFirst()
+        .orElseThrow(PromoterPhotosController::missing);
     if (!AccessRoles.isPromoterManager(actor.role()) && !photo.promoterId().equals(actor.promoterId())) throw missing();
     var path = files.path(photo.kind(), id, thumbnail);
     if (!Files.isRegularFile(path)) throw missing();
@@ -191,6 +211,7 @@ class PromoterPhotosController {
         .header("X-Content-Type-Options", "nosniff").body(new FileSystemResource(path));
   }
 
+  // Deleted records remain valid pagination cursors and retain their upload IDs.
   private Photo find(UUID id) {
     return db.query("SELECT * FROM promoter_photos WHERE id=?", PromoterPhotosController::photo, id.toString())
         .stream().findFirst().orElseThrow(PromoterPhotosController::missing);

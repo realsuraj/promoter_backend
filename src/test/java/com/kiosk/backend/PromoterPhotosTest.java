@@ -108,6 +108,18 @@ class PromoterPhotosTest {
     assertEquals(1, ((java.util.List<?>)day.get("presenceReports")).size());
     assertNotNull(day.get("punchInPhotoUrl"));
     assertEquals(200, photos.image(admin, UUID.fromString(photo.id()), true).getStatusCode().value());
+    UUID removed = UUID.fromString(photo.id());
+    assertEquals(403, assertThrows(ResponseStatusException.class,
+        () -> photos.delete(promoter, removed)).getStatusCode().value());
+    transactions.executeWithoutResult(status -> photos.delete(admin, removed));
+    assertEquals(java.util.List.of(second.imageUrl()), attendance.detail("owner",date).get("punchInPhotoUrls"));
+    assertEquals(day.get("firstPunchInAt"), attendance.detail("owner",date).get("firstPunchInAt"));
+    assertFalse(Files.exists(directory.resolve("work/" + removed + "-thumb.jpg")));
+    assertFalse(Files.exists(directory.resolve("work/" + removed + ".jpg")));
+    assertEquals(404, assertThrows(ResponseStatusException.class,
+        () -> photos.image(admin, removed, true)).getStatusCode().value());
+    assertEquals(photo, transactions.execute(status -> photos.upload(promoter, image, upload)));
+    assertEquals(java.util.List.of(second), photos.gallery(admin,"PUNCH_IN",null).items());
     transactions.executeWithoutResult(status -> attendance.deleteEvidence("owner", date));
     assertTrue(attendance.days(date, date, "owner").isEmpty());
   }
@@ -150,6 +162,9 @@ class PromoterPhotosTest {
     assertTrue(photos.issues(admin,false,null).isEmpty());
     assertEquals(resolution.note(),photos.issues(admin,true,null).get(0).resolution());
     assertThrows(ResponseStatusException.class,()->photos.resolve(admin,id,resolution));
+    transactions.executeWithoutResult(status -> photos.delete(admin,id));
+    assertTrue(photos.issues(admin,true,null).isEmpty());
+    assertTrue(photos.gallery(admin,"ISSUE",null).items().isEmpty());
   }
 
   private static MockHttpServletRequest request(String role, String promoter) {

@@ -72,7 +72,7 @@ final class PromoterPhotoFiles {
       try {
         Files.deleteIfExists(path(kind, id, thumbnail));
       } catch (IOException error) {
-        LoggerFactory.getLogger(PromoterPhotoFiles.class).warn("Could not remove uncommitted photo {}", id, error);
+        LoggerFactory.getLogger(PromoterPhotoFiles.class).warn("Could not remove photo {}", id, error);
       }
     }
   }
