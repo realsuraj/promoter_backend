@@ -90,5 +90,11 @@ final class TestDatabaseSchema {
         new ByteArrayResource(notificationSettings.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V26__notification_sender_and_total_stock.sql"),
         new ClassPathResource("db/migration/V27__notification_recipient_lists.sql")).execute(source);
+    String cartons = new ClassPathResource("db/migration/V49__rename_cartons.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(cartons.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String pcs = new ClassPathResource("db/migration/V50__rename_loose_stock_to_pcs.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(pcs.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 }

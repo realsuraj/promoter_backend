@@ -90,7 +90,7 @@ final class ProductPricingService {
       var existing = database.queryForList("""
           SELECT sku,name,image_url AS "imageUrl",category_id AS "categoryId",
             price,total_quantity AS "totalQuantity",product_role AS "role",product_type AS "productType",status,
-            units_per_box AS "unitsPerBox"
+            units_per_carton AS "unitsPerBox"
           FROM products WHERE id=? FOR UPDATE
           """, productId);
       if (existing.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Product not found.");
@@ -110,9 +110,9 @@ final class ProductPricingService {
     String type = Objects.toString(product.getOrDefault("productType","SALE"));
     if (!Set.of("PARENT","CHILD").contains(role)) throw invalid("Choose Parent or Child.");
     if (wasChild && "PARENT".equals(role) && Boolean.TRUE.equals(database.queryForObject("""
-        SELECT EXISTS(SELECT 1 FROM back_office_location_stock WHERE product_id=? AND loose_minis>0)
+        SELECT EXISTS(SELECT 1 FROM back_office_location_stock WHERE product_id=? AND pcs>0)
         """, Boolean.class, productId))) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT, "Reconcile the loose minis before changing this product to a parent.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "Reconcile the piece count before changing this product to a parent.");
     }
     if (name.isBlank() || name.length()>160 || sku.length()>80) throw invalid("Enter a product name of up to 160 characters.");
     if (!Set.of("Active","Inactive").contains(status) || !Set.of("SALE","PACKAGING").contains(type))
@@ -176,12 +176,12 @@ final class ProductPricingService {
     try {
       if (create) database.update("""
           INSERT INTO products(id,sku,name,image_url,category_id,price,total_quantity,product_role,status,product_type,
-            units_per_box,available_at_all_locations)
+            units_per_carton,available_at_all_locations)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
           """,productId,sku,name,image,categoryId,price,quantity,role,status,type,unitsPerBox,locationIds.isEmpty());
       else database.update("""
           UPDATE products SET sku=?,name=?,image_url=?,category_id=?,price=?,total_quantity=?,product_role=?,status=?,
-            product_type=?,units_per_box=? WHERE id=?
+            product_type=?,units_per_carton=? WHERE id=?
           """,sku,name,image,categoryId,price,quantity,role,status,type,unitsPerBox,productId);
     } catch (DuplicateKeyException error) { throw new ResponseStatusException(HttpStatus.CONFLICT,"SKU already exists."); }
     for (String locationId : locationIds) {
@@ -219,7 +219,7 @@ final class ProductPricingService {
         // Reject fractions and values outside the database integer range.
       }
     }
-    throw invalid("Units per box must be a whole number from 1 to 2,147,483,647.");
+    throw invalid("Units per carton must be a whole number from 1 to 2,147,483,647.");
   }
 
   void assertCanDelete(String productId) {

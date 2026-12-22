@@ -1,5 +1,6 @@
 package com.kiosk.backend;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -43,9 +44,18 @@ class PromoterInventoryController {
   }
 
   enum Balance {
-    KIOSK("kioskStock"), BOXES("boxes"), LOOSE_UNITS("looseMinis");
+    KIOSK("kioskStock"), BOXES("boxes"), PCS("pcs");
     final String field;
     Balance(String field) { this.field = field; }
+
+    @JsonCreator
+    static Balance parse(String value) {
+      return "LOOSE_UNITS".equals(value) ? PCS : valueOf(value);
+    }
+
+    boolean matchesSaved(String value) {
+      return name().equals(value) || (this == PCS && "LOOSE_UNITS".equals(value));
+    }
   }
 
   record Policy(Boolean mondayOnly) {}
@@ -81,9 +91,9 @@ class PromoterInventoryController {
     String locationId = assignedLocation(actor, false);
     boolean mondayOnly = mondayOnly();
     var products = db.queryForList("""
-        SELECT p.id,p.name,p.sku,p.product_role AS role,p.units_per_box AS "unitsPerBox",
-          COALESCE(k.stock,0) AS "kioskStock", COALESCE(b.boxes,0) AS boxes,
-          COALESCE(b.loose_minis,0) AS "looseUnits"
+        SELECT p.id,p.name,p.sku,p.product_role AS role,p.units_per_carton AS "unitsPerBox",
+          COALESCE(k.stock,0) AS "kioskStock", COALESCE(b.cartons,0) AS boxes,
+          COALESCE(b.pcs,0) AS pcs, COALESCE(b.pcs,0) AS "looseUnits"
         FROM products p
         LEFT JOIN product_location_stock k ON k.product_id=p.id AND k.location_id=?
         LEFT JOIN back_office_location_stock b ON b.product_id=p.id AND b.location_id=?
@@ -110,7 +120,7 @@ class PromoterInventoryController {
       var payload = event.payload();
       var details = payload.path("details");
       if (!productId.equals(event.recordId()) || !locationId.equals(details.path("locationId").asText()) ||
-          !body.balance().name().equals(details.path("balance").asText()) ||
+          !body.balance().matchesSaved(details.path("balance").asText()) ||
           payload.path("changes").path(0).path("after").asInt(-1) != count)
         throw conflict("This inventory submission ID has already been used.");
       return Map.of("quantity", count);
@@ -118,7 +128,7 @@ class PromoterInventoryController {
     if (mondayOnly() && !isMonday())
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Promoter inventory updates are available only on Mondays (IST).");
 
-    var product = db.queryForList("SELECT name, status, product_role, units_per_box FROM products WHERE id=? FOR UPDATE", productId)
+    var product = db.queryForList("SELECT name, status, product_role, units_per_carton FROM products WHERE id=? FOR UPDATE", productId)
         .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Product not found."));
     if (!"Active".equals(product.get("status"))) throw conflict("This product is inactive. Refresh inventory.");
     ProductPricingService.requireAvailableAt(db, productId, locationId);
@@ -148,14 +158,14 @@ class PromoterInventoryController {
 
   private void updateBackOffice(String productId, String locationId, Map<String, Object> product, Count body, int count, int expected) {
     boolean boxes = body.balance() == Balance.BOXES;
-    var size = product.get("units_per_box");
+    var size = product.get("units_per_carton");
     if (size == null && (boxes || !"CHILD".equals(product.get("product_role"))))
       throw conflict("This product is not configured for that back-office balance.");
-    if (boxes && !Objects.equals(size, quantity(body.expectedUnitsPerBox(), 1, "Previous units per box")))
-      throw conflict("The box size changed. Refresh inventory and try again.");
+    if (boxes && !Objects.equals(size, quantity(body.expectedUnitsPerBox(), 1, "Previous units per carton")))
+      throw conflict("The carton size changed. Refresh inventory and try again.");
     var before = BackOfficeBalance.read(db, locationId, productId);
-    requireCurrent(boxes ? before.boxes() : before.looseMinis(), expected);
-    var after = boxes ? new BackOfficeBalance(count, before.looseMinis()) : new BackOfficeBalance(before.boxes(), count);
+    requireCurrent(boxes ? before.boxes() : before.pcs(), expected);
+    var after = boxes ? new BackOfficeBalance(count, before.pcs()) : new BackOfficeBalance(before.boxes(), count);
     if (!after.equals(before)) after.save(db, locationId, productId, before);
   }
 

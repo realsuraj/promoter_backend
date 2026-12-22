@@ -192,7 +192,7 @@ class NotificationJobs {
     return db.query("""
         WITH tracked AS (
           SELECT l.id AS location_id,l.name AS location,p.id AS product_id,p.name AS product,p.sku,p.product_role,
-                 p.minimum_stock,p.back_office_minimum_stock,p.total_minimum_stock,p.units_per_box
+                 p.minimum_stock,p.back_office_minimum_stock,p.total_minimum_stock,p.units_per_carton
           FROM products p CROSS JOIN locations l
           WHERE p.status='Active' AND (p.minimum_stock>0 OR p.back_office_minimum_stock>0 OR p.total_minimum_stock>0)
             AND (p.available_at_all_locations OR EXISTS (
@@ -200,7 +200,7 @@ class NotificationJobs {
             ))
         ), stock AS (
           SELECT t.*, CAST(k.stock AS BIGINT) AS kiosk_units,
-                 CAST(COALESCE(b.boxes,0) AS BIGINT)*COALESCE(t.units_per_box,0)+COALESCE(b.loose_minis,0) AS office_units
+                 CAST(COALESCE(b.cartons,0) AS BIGINT)*COALESCE(t.units_per_carton,0)+COALESCE(b.pcs,0) AS office_units
           FROM tracked t
           LEFT JOIN product_location_stock k ON k.product_id=t.product_id AND k.location_id=t.location_id
           LEFT JOIN back_office_location_stock b ON b.product_id=t.product_id AND b.location_id=t.location_id
@@ -209,7 +209,7 @@ class NotificationJobs {
           WHERE t.minimum_stock>0
           UNION ALL
           SELECT t.*, 'BACK_OFFICE' AS area,t.back_office_minimum_stock AS minimum,office_units AS available FROM stock t
-          WHERE t.back_office_minimum_stock>0 AND (t.units_per_box>0 OR t.product_role='CHILD')
+          WHERE t.back_office_minimum_stock>0 AND (t.units_per_carton>0 OR t.product_role='CHILD')
           UNION ALL
           SELECT t.*, 'TOTAL' AS area,t.total_minimum_stock AS minimum,kiosk_units+office_units AS available FROM stock t
           WHERE t.total_minimum_stock>0

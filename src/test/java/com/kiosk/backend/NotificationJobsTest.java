@@ -36,7 +36,7 @@ class NotificationJobsTest {
     db.update("INSERT INTO locations(id,name) VALUES('market','Market'),('mall','Mall')");
     db.update("INSERT INTO promoters(id,employee_code,name,location_id) VALUES('staff','EMP1','Test Promoter','market')");
     db.update("""
-        INSERT INTO products(id,sku,name,price,product_role,units_per_box,minimum_stock,back_office_minimum_stock,available_at_all_locations)
+        INSERT INTO products(id,sku,name,price,product_role,units_per_carton,minimum_stock,back_office_minimum_stock,available_at_all_locations)
         VALUES('mini','MINI','Mini',0,'CHILD',10,5,22,FALSE)
         """);
     db.update("INSERT INTO product_available_locations(product_id,location_id) VALUES('mini','market')");
@@ -128,7 +128,7 @@ class NotificationJobsTest {
   void stockAlertsRetryFailuresAndRearmAfterRecovery() {
     db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
     db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',0)");
-    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('market','mini',2,2)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('market','mini',2,2)");
     doThrow(new IllegalStateException("SMTP delivery failed")).doNothing().when(mail).send(anyString(), anyString(), anyString());
 
     jobs.deliver(REPORT_TIME);
@@ -140,10 +140,10 @@ class NotificationJobsTest {
         body.contains("Market | Back office | Mini (MINI) | 22 minis available, minimum 22")
             && body.contains("Market | Kiosk | Mini (MINI) | 0 minis available, minimum 5") && !body.contains("Mall")));
 
-    db.update("UPDATE back_office_location_stock SET loose_minis=3");
+    db.update("UPDATE back_office_location_stock SET pcs=3");
     jobs.deliver(REPORT_TIME.plusMinutes(45));
     assertEquals(1, db.queryForObject("SELECT COUNT(*) FROM notification_low_stock", Integer.class));
-    db.update("UPDATE back_office_location_stock SET loose_minis=2");
+    db.update("UPDATE back_office_location_stock SET pcs=2");
     jobs.deliver(REPORT_TIME.plusMinutes(60));
     verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"), contains("Back office"));
     verify(mail, times(3)).send(anyString(), anyString(), anyString());
@@ -154,7 +154,7 @@ class NotificationJobsTest {
     db.update("UPDATE notification_settings SET stock_email='stock@example.com',stock_alerts=TRUE");
     db.update("UPDATE products SET minimum_stock=0,back_office_minimum_stock=0,total_minimum_stock=27 WHERE id='mini'");
     db.update("INSERT INTO product_location_stock(location_id,product_id,stock) VALUES('market','mini',5)");
-    db.update("INSERT INTO back_office_location_stock(location_id,product_id,boxes,loose_minis) VALUES('market','mini',2,2)");
+    db.update("INSERT INTO back_office_location_stock(location_id,product_id,cartons,pcs) VALUES('market','mini',2,2)");
     jobs.deliver(REPORT_TIME);
     jobs.deliver(REPORT_TIME.plusMinutes(15));
     verify(mail).send(eq("stock@example.com"), eq("Low stock alert | 1 balance"),

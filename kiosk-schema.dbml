@@ -399,7 +399,7 @@ Table operations.products {
   price numeric(12,2) [not null]
   total_quantity integer [not null, default: 1]
   minimum_stock integer [not null, default: 0]
-  units_per_box integer
+  units_per_carton integer
   available_at_all_locations boolean [not null, default: true]
   back_office_minimum_stock integer [not null, default: 0]
   total_minimum_stock integer [not null, default: 0]
@@ -420,7 +420,7 @@ Table operations.products {
     `((status)::text = ANY ((ARRAY['Active'::character varying, 'Inactive'::character varying])::text[]))` [name: 'products_status_check']
     `(total_minimum_stock >= 0)` [name: 'products_total_minimum_stock_check']
     `((total_quantity >= 1) AND (total_quantity <= 1000000))` [name: 'products_total_quantity_check']
-    `(units_per_box > 0)` [name: 'products_units_per_box_check']
+    `(units_per_carton > 0)` [name: 'products_units_per_box_check']
   }
 }
 
@@ -468,29 +468,29 @@ Table operations.product_location_stock {
 Table operations.back_office_stock {
   back_office_id varchar(36) [not null]
   product_id varchar(36) [not null]
-  boxes integer [not null]
+  cartons integer [not null]
 
   indexes {
     (back_office_id, product_id) [pk, name: 'back_office_stock_pkey']
   }
 
   checks {
-    `(boxes >= 0)` [name: 'back_office_stock_boxes_check']
+    `(cartons >= 0)` [name: 'back_office_stock_boxes_check']
   }
 }
 
 Table operations.back_office_location_stock {
   location_id varchar(80) [not null]
   product_id varchar(36) [not null]
-  boxes integer [not null]
-  loose_minis integer [not null, default: 0]
+  cartons integer [not null]
+  pcs integer [not null, default: 0]
 
   indexes {
     (location_id, product_id) [pk, name: 'back_office_location_stock_pkey']
   }
 
   checks {
-    `((boxes >= 0) AND (loose_minis >= 0) AND ((boxes > 0) OR (loose_minis > 0)))` [name: 'back_office_location_stock_counts_check']
+    `((cartons >= 0) AND (pcs >= 0) AND ((cartons > 0) OR (pcs > 0)))` [name: 'back_office_location_stock_counts_check']
   }
 }
 
@@ -499,12 +499,12 @@ Table operations.back_office_transfers {
   back_office_id varchar(36)
   location_id varchar(80) [not null]
   product_id varchar(36) [not null]
-  boxes integer [not null]
+  cartons integer [not null]
   units integer [not null]
-  loose_units integer [not null, default: 0]
+  pcs integer [not null, default: 0]
 
   checks {
-    `(boxes >= 0)` [name: 'back_office_transfers_boxes_check']
+    `(cartons >= 0)` [name: 'back_office_transfers_boxes_check']
     `(units > 0)` [name: 'back_office_transfers_units_check']
   }
 }

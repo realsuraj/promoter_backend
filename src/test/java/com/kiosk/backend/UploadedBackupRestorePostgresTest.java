@@ -42,6 +42,13 @@ class UploadedBackupRestorePostgresTest {
       var targetDb = new JdbcTemplate(target);
       seed(sourceDb, "native-owner", "native-kiosk", 42);
       seed(targetDb, "old-owner", "old-kiosk", 7);
+      String cartons = version.equals("latest") ? "cartons" : "boxes";
+      String unitsPerCarton = version.equals("latest") ? "units_per_carton" : "units_per_box";
+      sourceDb.update("UPDATE products SET " + unitsPerCarton + "=430 WHERE id='product'");
+      String stockPieces = version.equals("latest") ? "pcs" : "loose_minis";
+      String transferPieces = version.equals("latest") ? "pcs" : "loose_units";
+      sourceDb.update("INSERT INTO back_office_location_stock(location_id,product_id," + cartons + "," + stockPieces + ") VALUES('native-kiosk','product',280,4)");
+      sourceDb.update("INSERT INTO back_office_transfers(request_id,location_id,product_id," + cartons + ",units," + transferPieces + ") VALUES('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','native-kiosk','product',2,863,3)");
       if (version.equals("44")) {
         sourceDb.execute("CREATE TABLE retired_table (id int)");
         sourceDb.execute("CREATE TABLE changed_table (old_field text, label text, id int)");
@@ -91,6 +98,11 @@ class UploadedBackupRestorePostgresTest {
       var result = transaction.execute(status -> restore(service, actor, file));
       assertNotNull(result);
       assertEquals("native-owner", result.restoredAdmin());
+      assertEquals(430, targetDb.queryForObject("SELECT units_per_carton FROM products WHERE id='product'", Integer.class));
+      assertEquals(280, targetDb.queryForObject("SELECT cartons FROM back_office_location_stock WHERE location_id='native-kiosk'", Integer.class));
+      assertEquals(4, targetDb.queryForObject("SELECT pcs FROM back_office_location_stock WHERE location_id='native-kiosk'", Integer.class));
+      assertEquals(2, targetDb.queryForObject("SELECT cartons FROM back_office_transfers WHERE request_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", Integer.class));
+      assertEquals(3, targetDb.queryForObject("SELECT pcs FROM back_office_transfers WHERE request_id='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'", Integer.class));
       if (version.equals("44")) {
         assertEquals("a\tb\nc", targetDb.queryForObject("SELECT label FROM changed_table WHERE id=3 AND added=15", String.class));
         assertEquals(1, targetDb.queryForObject("SELECT id FROM new_table", Integer.class));
