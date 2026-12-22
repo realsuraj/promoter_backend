@@ -119,6 +119,21 @@ class FinanceImportTest {
       mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "sales.csv").header("Authorization", auth)
           .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second)).andExpect(status().isAccepted());
       awaitImports(worker, db);
+      var firstPage = mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth).param("size", "1"))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(1))
+          .andExpect(jsonPath("$.rows[0].voucher_no").value("V2")).andExpect(jsonPath("$.hasMore").value(true))
+          .andReturn().getResponse();
+      String cursor = new com.fasterxml.jackson.databind.ObjectMapper().readTree(firstPage.getContentAsString())
+          .get("nextCursor").asText();
+      mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth).param("size", "1").param("cursor", cursor))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].voucher_no").value("V1"))
+          .andExpect(jsonPath("$.hasMore").value(false));
+      mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth).param("value_min", "0"))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(1))
+          .andExpect(jsonPath("$.rows[0].value").value("10.25"));
+      mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth).param("party_name", "party"))
+          .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(1))
+          .andExpect(jsonPath("$.rows[0].voucher_no").value("V1")).andExpect(jsonPath("$.hasMore").value(false));
       mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization", auth).param("from", "2026-12-01"))
           .andExpect(status().isOk()).andExpect(jsonPath("$.totals.value").value("8.25"))
           .andExpect(jsonPath("$.totals.rows").value("2")).andExpect(jsonPath("$.months[0].month").value("2026-12"))
@@ -132,7 +147,7 @@ class FinanceImportTest {
       assertEquals(2L, db.queryForObject("SELECT count(*) FROM finance.finance_entries", Long.class));
       assertEquals("FAILED", db.queryForObject("SELECT status FROM finance.finance_imports WHERE filename = 'invalid.csv'", String.class));
 
-      var download = mvc.perform(get(FinanceController.DOWNLOAD_PATH).cookie(cookie).param("city", "Mumbai"))
+      var download = mvc.perform(get(FinanceController.DOWNLOAD_PATH).cookie(cookie).param("voucher_no", "V2"))
           .andExpect(status().isOk()).andExpect(content().contentType("application/gzip")).andReturn().getResponse();
       try (var zipped = new GZIPInputStream(new ByteArrayInputStream(download.getContentAsByteArray()))) {
         String exported = new String(zipped.readAllBytes(), StandardCharsets.UTF_8);
@@ -140,15 +155,25 @@ class FinanceImportTest {
         assertTrue(exported.contains("'=1+1,0002"));
         assertFalse(exported.contains("Party, Inc"));
       }
+      // Simulate one remaining slot and verify that the whole two-row file rolls back.
+      db.update("UPDATE finance.finance_daily SET row_count=49999998 WHERE city='Pune'");
+      mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "capacity.csv").header("Authorization", auth)
+          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + first)).andExpect(status().isAccepted());
+      awaitImports(worker, db);
+      assertTrue(db.queryForObject("SELECT error FROM finance.finance_imports WHERE filename='capacity.csv'", String.class)
+          .contains("5 crore"));
+      assertEquals(2L, db.queryForObject("SELECT count(*) FROM finance.finance_entries", Long.class));
+      db.update("UPDATE finance.finance_daily SET row_count=1 WHERE city='Pune'");
       int batch = Integer.getInteger("kiosk.finance.benchmark.rows", 0);
       if (batch > 0) {
         Path fixture = work.resolve("benchmark.csv");
         String[] sample = new String[1000];
         for (int i = 0; i < sample.length; i++) {
           String day = java.time.LocalDate.of(2025, 1, 1).plusDays(i % 365).toString();
-          sample[i] = "batch," + day + ",Customer,C" + i + ",Product,P" + i
-              + ",5,2,3,15,Sale,V" + i + ",Ledger,S" + i + ",Brand " + (i % 10)
-              + ",City " + (i % 100) + ",West,MH\n";
+          sample[i] = "Sales-Dec-2025.xlsx," + day + ",Fresh Market Retail Pvt Ltd,CUST-" + i
+              + ",Chocolate Cremkakao Minis 200g,ITEM-" + i
+              + ",5,2,199.50,997.50,Sale,INV-2025-" + i + ",Domestic sales,LOACKER-MINI-" + i
+              + ",Brand " + (i % 10) + ",City " + (i % 100) + ",West,Maharashtra\n";
         }
         try (var output = Files.newBufferedWriter(fixture)) {
           output.write(csv);
@@ -161,10 +186,27 @@ class FinanceImportTest {
         }
         awaitImports(worker, db, Duration.ofMinutes(2));
         long imported = System.nanoTime();
+        System.out.println("Storage bytes " + db.queryForMap("""
+            SELECT pg_table_size('finance.finance_entries') AS data,
+                   pg_indexes_size('finance.finance_entries') AS indexes,
+                   pg_total_relation_size('finance.finance_daily') AS summaries
+            """));
         mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization", auth).param("to", "2025-12-31"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.totals.rows").value(Integer.toString(batch)));
-        System.out.printf("Finance benchmark %,d synthetic rows, import %.2fs, dashboard %.2fs%n", batch,
-            (imported - start) / 1e9, (System.nanoTime() - imported) / 1e9);
+        long aggregated = System.nanoTime();
+        var response = mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth)
+                .param("brand", "Brand 1").param("to", "2025-12-31").param("size", "100"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(100))
+            .andExpect(jsonPath("$.hasMore").value(true)).andReturn().getResponse();
+        long firstLoaded = System.nanoTime();
+        var firstRecords = new com.fasterxml.jackson.databind.ObjectMapper().readTree(response.getContentAsString());
+        mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth)
+                .param("brand", "Brand 1").param("to", "2025-12-31").param("size", "100")
+                .param("cursor", firstRecords.get("nextCursor").asText()))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(100));
+        System.out.printf("Finance benchmark %,d synthetic rows, import %.2fs, dashboard %.2fs, first page %.3fs, next page %.3fs%n",
+            batch, (imported - start) / 1e9, (aggregated - imported) / 1e9,
+            (firstLoaded - aggregated) / 1e9, (System.nanoTime() - firstLoaded) / 1e9);
       }
     } finally {
       worker.shutdown();
