@@ -176,7 +176,11 @@ class AuthFilter extends OncePerRequestFilter {
         || ("POST".equals(request.getMethod()) && UploadedBackupController.RESTORE_PATH.equals(path));
   }
   @Override protected void doFilterInternal(HttpServletRequest req,HttpServletResponse res,FilterChain chain)throws ServletException,java.io.IOException {
-    String auth=req.getHeader("Authorization");Principal p=auth!=null&&auth.startsWith("Bearer ")?(req.getMethod().equals("POST") && req.getRequestURI().equals("/api/v1/promoter/location-events/batch") ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))):null;
+    boolean locationPost = req.getMethod().equals("POST") && Set.of(
+        "/api/v1/promoter/location-events/batch","/api/v1/promoter/location-status").contains(req.getRequestURI());
+    String auth=req.getHeader("Authorization");
+    Principal p=auth!=null&&auth.startsWith("Bearer ") ?
+        (locationPost ? tokens.verifyLocationToken(auth.substring(7)) : tokens.verify(auth.substring(7))) : null;
     if(p==null){res.setStatus(401);res.setContentType("application/json");res.getWriter().write("{\"error\":\"Authentication required\"}");return;}
     String path = req.getRequestURI();
     if (AccessRoles.isFieldRole(p.role()) && !path.startsWith("/api/v1/admin/trackers/")
@@ -344,7 +348,11 @@ class ApiController {
     for(var event:events) if(locationEvidence.savePunchTime(promoter.promoterId(),event)) updated++;
     return Map.of("updated",updated);
   }
-  @PostMapping("/promoter/location-status") Map<String,Object> locationStatus(HttpServletRequest r,@RequestBody Map<String,String>b){require(r,"PROMOTER");return Map.of("status",b.getOrDefault("status","UNKNOWN"));}
+  @PostMapping("/promoter/location-status")
+  Map<String,Object> locationStatus(HttpServletRequest r,@RequestBody Map<String,String>b){
+    var promoter=require(r,"PROMOTER");
+    return Map.of("saved",locationEvidence.reportIssue(promoter.promoterId(),b.get("presenceId"),b.get("status")));
+  }
 
   @Transactional @PostMapping({"/promoter/punches","/promoter/punch-outs"}) List<String> savePunches(
       HttpServletRequest request,@RequestBody Map<String,List<Map<String,String>>> body) {

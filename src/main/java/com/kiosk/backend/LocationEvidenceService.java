@@ -20,6 +20,19 @@ class LocationEvidenceService {
 
   LocationEvidenceService(JdbcTemplate database) { this.database = database; }
 
+  boolean reportIssue(String promoterId,String presenceId,String status) {
+    // Older clients omit the punch ID. Never guess which session to update.
+    if(presenceId==null || presenceId.isBlank()) return false;
+    if(status==null || !Set.of("PERMISSION_REQUIRED","BACKGROUND_PERMISSION_REQUIRED","PRECISE_REQUIRED",
+        "GPS_DISABLED","LOCATION_UNAVAILABLE","BACKGROUND_RESTRICTED","SERVICE_STOPPED",
+        "SERVICE_START_FAILED","NOTIFICATIONS_DISABLED","SAVE_FAILED","UPLOAD_FAILED").contains(status))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Unknown tracking issue");
+    return database.update("""
+        UPDATE presence_reports SET tracking_issue=?,tracking_issue_at=?
+        WHERE promoter_id=? AND source_presence_id=? AND checked_out_at IS NULL AND deleted_at IS NULL
+        """,status,LocalDateTime.now(ZoneOffset.UTC),promoterId,presenceId)==1;
+  }
+
   List<Map<String,Object>> batch(String promoterId, List<Map<String,Object>> events) {
     var results = new ArrayList<Map<String,Object>>();
     for (var event : events) {

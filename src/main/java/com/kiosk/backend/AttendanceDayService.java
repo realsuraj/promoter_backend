@@ -297,6 +297,10 @@ final class AttendanceDayService {
             var report=new LinkedHashMap<String,Object>();
             report.put("id",r.get("id"));report.put("location",r.get("display_location_name"));
             report.put("checkedInAt",instant(r.get("checked_in_at")).toString());
+            if(r.get("tracking_issue_at")!=null) {
+              report.put("trackingIssue",r.get("tracking_issue"));
+              report.put("trackingIssueAt",instant(r.get("tracking_issue_at")).toString());
+            }
             report.put("checkedOutAt",r.get("checked_out_at")==null ? null : instant(r.get("checked_out_at")).toString());
             return report;
           }).toList());

@@ -142,6 +142,9 @@ class SessionManagementTest {
         .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isUnauthorized());
     mvc.perform(post("/api/v1/auth/change-password").header("Authorization","Bearer "+scoped)
         .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isUnauthorized());
+    mvc.perform(post("/api/v1/promoter/location-status").header("Authorization","Bearer "+scoped)
+        .contentType(MediaType.APPLICATION_JSON).content("{\"presenceId\":\"unknown\",\"status\":\"GPS_DISABLED\"}"))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.saved").value(false));
     mvc.perform(post("/api/v1/promoter/location-events/batch").header("Authorization","Bearer "+scoped)
         .contentType(MediaType.APPLICATION_JSON).content("{\"events\":[]}")).andExpect(status().isOk());
     String future=tokens.locationUploadToken(access,java.time.Instant.now().plusSeconds(300),java.time.Instant.now().plusSeconds(3600));

@@ -48,6 +48,25 @@ class AttendanceDayTest {
     for(int i=0;i<count;i++) sample("p",day.atTime(9,0).toInstant(ZoneOffset.UTC).plusSeconds(i*900L).toString(),19.076,5,false,i+1);
   }
 
+  @Test void trackingIssueBelongsOnlyToTheAuthenticatedOpenPunch() {
+    preparePresence();
+    db.update("""
+        INSERT INTO presence_reports(id,source_presence_id,promoter_id,location_id,location_name,
+          checked_in_at,attendance_day_id)
+        VALUES ('punch','device-punch','p','kiosk','Original kiosk',
+          TIMESTAMP '2026-12-11 09:00:00','p/2026-12-11')
+        """);
+    assertFalse(evidence.reportIssue("other","device-punch","GPS_DISABLED"));
+    assertFalse(evidence.reportIssue("p",null,"GPS_DISABLED"));
+    assertTrue(evidence.reportIssue("p","device-punch","BACKGROUND_PERMISSION_REQUIRED"));
+    var details=at("2026-12-11T10:00:00Z").detail("p",day);
+    var punch=(Map<?,?>)((List<?>)details.get("presenceReports")).get(0);
+    assertEquals("BACKGROUND_PERMISSION_REQUIRED",punch.get("trackingIssue"));
+    assertNotNull(punch.get("trackingIssueAt"));
+    db.update("UPDATE presence_reports SET checked_out_at=TIMESTAMP '2026-12-11 10:00:00'");
+    assertFalse(evidence.reportIssue("p","device-punch","GPS_DISABLED"));
+  }
+
   @Test void kioskTimeStopsAtStaleSamplesUnusableFixesAndPunchOut() {
     preparePresence();
     db.update("UPDATE attendance_days SET presence_interval_minutes=15 WHERE promoter_id='p'");
