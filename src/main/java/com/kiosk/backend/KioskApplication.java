@@ -235,7 +235,7 @@ class ApiController {
     Principal p=require(r,"PROMOTER");
     Map<String,Object> m=one("""
         SELECT id,employee_code AS "employeeCode",name AS "fullName",mobile,email,location_id AS "locationId",
-               location AS "locationName",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
+               location AS "locationName",(SELECT city FROM locations WHERE id=p.location_id) AS "locationCity",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
                target_hours*60 AS "expectedMinutes",CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",
                CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
                presence_interval_minutes AS "presenceIntervalMinutes",status,
@@ -443,7 +443,7 @@ class ApiController {
   @GetMapping("/admin/locations")
   List<Map<String,Object>> locations(HttpServletRequest request) {
     requireStaff(request, AccessRoles::isStaff);
-    return all("SELECT id,name FROM locations ORDER BY name");
+    return all("SELECT id,name,city FROM locations ORDER BY name");
   }
 
   private static final String PROMOTER_FIELDS = """
@@ -494,7 +494,7 @@ class ApiController {
     var restored = new LinkedHashMap<String,Integer>();
     if ("CONFIRMED".equals(sale.get("status"))) {
       if (location.isBlank())
-        throw new ResponseStatusException(HttpStatus.CONFLICT,"This older sale has no recorded kiosk, so its stock cannot be restored safely. Reconcile its stock location before deleting it.");
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"This older sale has no recorded store, so its stock cannot be restored safely. Reconcile the store stock before deleting it.");
       var items = new PackSalesService(db).historyItems(id);
       if (items.isEmpty())
         throw new ResponseStatusException(HttpStatus.CONFLICT,"This sale has no item details, so its stock cannot be restored safely.");
@@ -633,7 +633,7 @@ class ApiController {
     Principal actor = requireStaff(request, AccessRoles::isInventoryManager);
     one("SELECT id FROM products WHERE id=? FOR UPDATE",id);
     if (!(body.get("stocks") instanceof List<?> requested) || requested.isEmpty())
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a location and stock quantity.");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a store and stock quantity.");
     var seen = new HashSet<String>();
     var before = new LinkedHashMap<String,Object>();
     var after = new LinkedHashMap<String,Object>();
@@ -643,7 +643,7 @@ class ApiController {
       String location = Objects.toString(row.get("locationId"),"");
       var kiosk = all("SELECT name FROM locations WHERE id=? FOR KEY SHARE",location);
       if (location.isBlank() || !seen.add(location) || kiosk.isEmpty())
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose distinct locations from the master list.");
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose distinct stores from the master list.");
       ProductPricingService.requireAvailableAt(db,id,location);
       int quantity = stockValue(row.get("stock"));
       if (row.containsKey("expectedStock")) {
@@ -653,7 +653,7 @@ class ApiController {
           Integer.class,id,location);
       int previous = balance.isEmpty() ? 0 : balance.get(0);
       if (row.containsKey("expectedStock") && previous != stockValue(row.get("expectedStock")) && previous != quantity)
-        throw new ResponseStatusException(HttpStatus.CONFLICT,"Kiosk stock changed. Refresh inventory and try again.");
+        throw new ResponseStatusException(HttpStatus.CONFLICT,"Store stock changed. Refresh inventory and try again.");
       String label = "Stock at " + kiosk.get(0).get("name");
       before.put(label,previous);
       after.put(label,quantity);
@@ -692,7 +692,7 @@ class ApiController {
     db.update("INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING",id,location);
     int previous = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE", Integer.class,id,location);
     if (previous != expected)
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"Kiosk stock changed. Refresh inventory and recount.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"Store stock changed. Refresh inventory and recount.");
     if (previous != quantity) db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",quantity,id,location);
     InventoryMovements.count(db,id,location,previous,quantity,actor,submissionId);
     var product = adminProduct(id);
@@ -719,10 +719,10 @@ class ApiController {
             SELECT 1 FROM product_available_locations a WHERE a.product_id=p.id AND a.location_id=l.id
           ))
           """,id,locationId).isEmpty())
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a location where the product is available.");
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a store where the product is available.");
       var areas = Map.of("minimumStock","KIOSK","backOfficeMinimumStock","BACK_OFFICE");
       if (body.containsKey("totalMinimumStock") || areas.keySet().stream().noneMatch(body::containsKey))
-        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide a kiosk or back-office minimum.");
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Provide a store or back-office minimum.");
       var previous = new HashMap<String,Object>();
       var updated = new HashMap<String,Object>();
       for (var entry : areas.entrySet()) {
@@ -790,45 +790,47 @@ class ApiController {
   Map<String,Object> addLocation(HttpServletRequest request,@RequestBody Map<String,Object> body) {
     Principal actor = requireStaff(request, AccessRoles::isStaff);
     String name = locationName(body);
+    String city = IndiaCityCatalog.require(body.get("city"));
     String id = id();
-    try { db.update("INSERT INTO locations(id,name) VALUES(?,?)",id,name); }
+    try { db.update("INSERT INTO locations(id,name,city) VALUES(?,?,?)",id,name,city); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),Map.of("name",name),Map.of());
-    return Map.of("id",id,"name",name);
+    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),Map.of("name",name,"city",city),Map.of());
+    return Map.of("id",id,"name",name,"city",city);
   }
 
   @Transactional @PatchMapping("/admin/locations/{id}")
   Map<String,Object> editLocation(HttpServletRequest request,@PathVariable String id,@RequestBody Map<String,Object> body) {
     Principal actor = require(request,"ADMIN");
     String name = locationName(body);
-    var before = one("SELECT name FROM locations WHERE id=? FOR UPDATE",id);
-    try { db.update("UPDATE locations SET name=? WHERE id=?",name,id); }
+    String city = IndiaCityCatalog.require(body.get("city"));
+    var before = one("SELECT name,city FROM locations WHERE id=? FOR UPDATE",id);
+    try { db.update("UPDATE locations SET name=?,city=? WHERE id=?",name,city,id); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,UPDATE,LOCATION,id,name,before,Map.of("name",name),Map.of());
-    return Map.of("id",id,"name",name);
+    audit.change(actor,UPDATE,LOCATION,id,name,before,Map.of("name",name,"city",city),Map.of());
+    return Map.of("id",id,"name",name,"city",city);
   }
 
   private static String locationName(Map<String,Object> body) {
     String name = Objects.toString(body.get("name"),"").trim();
     if (name.isBlank() || name.length()>160)
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Location name is required and must be 160 characters or fewer.");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Store name is required and must be 160 characters or fewer.");
     return name;
   }
 
   private static ResponseStatusException duplicateLocation() {
-    return new ResponseStatusException(HttpStatus.CONFLICT,"A location with this name already exists.");
+    return new ResponseStatusException(HttpStatus.CONFLICT,"A store with this name already exists.");
   }
   @Transactional @DeleteMapping("/admin/locations/{id}")
   void deleteLocation(HttpServletRequest request, @PathVariable String id) {
     Principal actor = require(request,"ADMIN");
     var location = one("SELECT name FROM locations WHERE id=? FOR UPDATE",id);
     if (!all("SELECT id FROM sales WHERE location_id=? LIMIT 1",id).isEmpty())
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location has sales history and cannot be deleted.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This store has sales history and cannot be deleted.");
     if (!all("SELECT 1 FROM product_location_stock WHERE location_id=? AND stock>0 LIMIT 1",id).isEmpty()) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has stock. Reconcile its quantities before deleting it.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This store still has stock. Reconcile its quantities before deleting it.");
     }
     if (!all("SELECT 1 FROM back_office_location_stock WHERE location_id=? LIMIT 1",id).isEmpty()) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"This location still has back-office stock. Reconcile its quantities before deleting it.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This store still has back-office stock. Reconcile its quantities before deleting it.");
     }
     var promoters = all("SELECT id,name FROM promoters WHERE location_id=? ORDER BY id",id);
     db.update("DELETE FROM product_location_stock WHERE location_id=?",id);
@@ -915,7 +917,7 @@ class ApiController {
         !Set.of("Active","Inactive").contains(status))
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter a valid employee ID, name and status.");
     if (locationId.equals("__unassigned__") || all("SELECT id FROM locations WHERE id=?",locationId).isEmpty())
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select a kiosk from the location list.");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Select a store from the store list.");
     String password = create ? validPromoterPassword(fields.get("initialPassword")) : null;
     int hours;
     try {

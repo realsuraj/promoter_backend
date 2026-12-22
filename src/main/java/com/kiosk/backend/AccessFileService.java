@@ -39,14 +39,14 @@ class AccessFileService {
     }
     var profiles = database.queryForList("""
         SELECT id,employee_code AS "employeeCode",name AS "fullName",mobile,email,location_id AS "locationId",
-               location AS "locationName",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
+               location AS "locationName",(SELECT city FROM locations WHERE id=promoter_details.location_id) AS "locationCity",latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",
                target_hours*60 AS "expectedMinutes",CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",
                CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",shift_timezone AS "shiftTimezone",
                presence_interval_minutes AS "presenceIntervalMinutes" FROM promoter_details WHERE id=? AND status='Active'
         """, promoterId);
     if (profiles.isEmpty()) throw new IllegalArgumentException("Choose an active candidate.");
     Map<String, Object> profile = new HashMap<>(profiles.get(0));
-    if (Objects.toString(profile.get("locationName"), "").isBlank()) throw new IllegalArgumentException("Assign the candidate a kiosk/location before exporting.");
+    if (Objects.toString(profile.get("locationName"), "").isBlank()) throw new IllegalArgumentException("Assign the candidate a store before exporting.");
     profile.putAll(Map.of("shiftId", "day", "shiftName", "Assigned shift", "graceMinutes", 10, "trackingAuthorized", false, "serverTime", Instant.now().toString()));
     List<Map<String, Object>> products = new ProductPricingService(database).mobileCatalog(profile.get("locationId").toString(), productIds);
     String accessId = UUID.randomUUID().toString();

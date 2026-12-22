@@ -76,7 +76,7 @@ final class PromoterCoordinateRequests {
     if (decision.equals(request.get("status"))) return Map.of("status", decision);
     if (!"PENDING".equals(request.get("status")) || !"Active".equals(promoter.get("status")) ||
         !Objects.equals(promoter.get("location_id"), request.get("location_id"))) {
-      throw conflict("This request is no longer pending for the promoter’s current location. Refresh the promoter list.");
+      throw conflict("This request is no longer pending for the promoter’s current store. Refresh the promoter list.");
     }
 
     var before = new LinkedHashMap<String, Object>();
