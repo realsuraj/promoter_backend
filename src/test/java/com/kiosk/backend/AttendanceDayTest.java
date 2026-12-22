@@ -263,11 +263,27 @@ class AttendanceDayTest {
 
   @Test void historicalAssignmentSurvivesLocationAndScheduleChanges() {
     ticks(32);
+    db.update("""
+        INSERT INTO presence_reports(id,source_presence_id,promoter_id,location_id,location_name,
+          checked_in_at,checked_out_at,attendance_day_id)
+        VALUES ('renamed-store-punch','device-punch','p','kiosk','Original kiosk',
+          TIMESTAMP '2026-12-11 09:00:00',TIMESTAMP '2026-12-11 17:00:00','p/2026-12-11')
+        """);
     db.update("UPDATE locations SET name='Renamed'");
-    db.update("UPDATE promoters SET target_hours=4,shift_starts_at='12:00',shift_ends_at='16:00'");
+    db.update("INSERT INTO locations(id,name) VALUES('other-store','Other store')");
+    db.update("UPDATE promoters SET location_id='other-store',target_hours=4,shift_starts_at='12:00',shift_ends_at='16:00'");
     var result=at("2026-12-11T18:00:00Z").detail("p",day);
-    assertEquals("Original kiosk",result.get("location"));assertEquals(480,result.get("expectedMinutes"));
+    assertEquals("Renamed",result.get("location"));assertEquals("kiosk",result.get("locationId"));
+    assertEquals(480,result.get("expectedMinutes"));
     assertEquals("FULL_DAY",result.get("dailyStatus"));
+    var firstInterval=(Map<?,?>)((List<?>)result.get("intervals")).get(0);
+    assertEquals("Renamed",((Map<?,?>)firstInterval.get("latest")).get("location"));
+    assertEquals("Renamed",((Map<?,?>)((List<?>)result.get("presenceReports")).get(0)).get("location"));
+    assertEquals("Original kiosk",db.queryForObject("SELECT location_name FROM attendance_days WHERE promoter_id='p'",String.class));
+    var summary=at("2026-12-11T18:00:00Z").days(day,day,null).get(0);
+    assertEquals("Renamed",summary.get("location"));
+    db.update("DELETE FROM locations WHERE id='kiosk'");
+    assertEquals("Original kiosk",at("2026-12-11T18:00:00Z").detail("p",day).get("location"));
   }
 
   @Test void overnightShiftUsesAssignedTimezoneAndShiftStartDate() {

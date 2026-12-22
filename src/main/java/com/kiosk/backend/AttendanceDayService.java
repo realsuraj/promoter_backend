@@ -105,8 +105,11 @@ final class AttendanceDayService {
     var groups=new HashMap<Key,List<Map<String,Object>>>();
     var settings=new HashMap<Key,Map<String,Object>>();
     var dayKeys=new HashMap<String,Key>();
-    var storedDays=db.queryForList("SELECT * FROM attendance_days WHERE work_date>=? AND work_date<=?"+
-        (promoterId==null ? "" : " AND promoter_id=?"),
+    var storedDays=db.queryForList("""
+        SELECT d.*, COALESCE(l.name,d.location_name) AS display_location_name
+        FROM attendance_days d LEFT JOIN locations l ON l.id=d.location_id
+        WHERE d.work_date>=? AND d.work_date<=?
+        """ + (promoterId==null ? "" : " AND d.promoter_id=?"),
         promoterId==null ? new Object[]{java.sql.Date.valueOf(from),java.sql.Date.valueOf(to)}
             : new Object[]{java.sql.Date.valueOf(from),java.sql.Date.valueOf(to),promoterId});
     for(var stored:storedDays) {
@@ -117,7 +120,7 @@ final class AttendanceDayService {
       dayKeys.put(stored.get("id").toString(),key);
       var assignment=new HashMap<>(profile);
       ZoneId zone=LocationEvidenceService.zone(stored.get("timezone"));
-      assignment.put("location_id",stored.get("location_id"));assignment.put("location",stored.get("location_name"));
+      assignment.put("location_id",stored.get("location_id"));assignment.put("location",stored.get("display_location_name"));
       assignment.put("shift_timezone",zone.getId());assignment.put("target_minutes",stored.get("target_minutes"));
       assignment.put("presence_interval_minutes",stored.get("presence_interval_minutes"));
       assignment.put("shift_starts_at",instant(stored.get("shift_start")).atZone(zone).toLocalTime());
@@ -127,7 +130,9 @@ final class AttendanceDayService {
     }
     var dateRange=new Object[]{java.sql.Date.valueOf(from),java.sql.Date.valueOf(to)};
     var samples=db.queryForList("""
-        SELECT e.* FROM location_events e JOIN attendance_days d ON d.id=e.attendance_day_id
+        SELECT e.*, COALESCE(l.name,e.location_name) AS display_location_name
+        FROM location_events e JOIN attendance_days d ON d.id=e.attendance_day_id
+        LEFT JOIN locations l ON l.id=e.location_id
         WHERE d.work_date>=? AND d.work_date<=? AND e.deleted_at IS NULL
         """ + (promoterId==null ? "" : " AND d.promoter_id=?") + " ORDER BY e.captured_at,e.event_id",
         promoterId==null ? dateRange : new Object[]{dateRange[0],dateRange[1],promoterId});
@@ -136,8 +141,9 @@ final class AttendanceDayService {
       if(key!=null) groups.get(key).add(sample);
     }
     var reports=db.queryForList("""
-        SELECT r.*, p.image_url AS punch_in_photo_url
+        SELECT r.*, COALESCE(l.name,r.location_name) AS display_location_name, p.image_url AS punch_in_photo_url
         FROM presence_reports r JOIN attendance_days d ON d.id=r.attendance_day_id
+        LEFT JOIN locations l ON l.id=r.location_id
         LEFT JOIN promoter_photos p ON p.promoter_id=r.promoter_id AND p.punch_id=r.source_presence_id
           AND p.kind='PUNCH_IN'
         WHERE d.work_date>=? AND d.work_date<=? AND r.deleted_at IS NULL
@@ -289,7 +295,7 @@ final class AttendanceDayService {
       result.put("intervals",timeline);result.put("overtimeIntervals",overtimeTimeline);result.put("outsideShiftSamples",outside);
       result.put("presenceReports",reports.stream().map(r -> {
             var report=new LinkedHashMap<String,Object>();
-            report.put("id",r.get("id"));report.put("location",r.get("location_name"));
+            report.put("id",r.get("id"));report.put("location",r.get("display_location_name"));
             report.put("checkedInAt",instant(r.get("checked_in_at")).toString());
             report.put("checkedOutAt",r.get("checked_out_at")==null ? null : instant(r.get("checked_out_at")).toString());
             return report;
@@ -447,7 +453,7 @@ final class AttendanceDayService {
     result.put("capturedLocal",instant(sample.get("captured_at")).atZone(zone).toLocalDateTime().toString());
     for(var pair:Map.of("latitude","latitude","longitude","longitude","accuracyMeters","accuracy_meters",
         "distanceMeters","distance_meters","source","source","mockLocation","mock_location",
-        "deviceId","device_id","sequence","sequence_number","location","location_name").entrySet())
+        "deviceId","device_id","sequence","sequence_number","location","display_location_name").entrySet())
       result.put(pair.getKey(),sample.get(pair.getValue()));
     result.put("status",attendanceStatus(sample,profile));
     result.put("receivedAt",sample.get("received_at")==null ? null : instant(sample.get("received_at")).toString());

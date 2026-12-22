@@ -205,11 +205,13 @@ class PromoterBreaksController {
         WITH report AS (
           SELECT b.id,b.break_label,b.started_at,b.planned_minutes,
                  COALESCE(b.ended_at, CASE WHEN expiry.at <= statement_timestamp() THEN expiry.at END) AS ended_at,
-                 d.work_date,d.timezone,p.id AS promoter_id,p.name,p.employee_code,r.location_name
+                 d.work_date,d.timezone,p.id AS promoter_id,p.name,p.employee_code,
+                 COALESCE(l.name,r.location_name) AS location_name
           FROM operations.attendance_days d
           JOIN operations.presence_reports r ON r.attendance_day_id=d.id AND r.deleted_at IS NULL
           JOIN operations.promoter_breaks b ON b.presence_report_id=r.id
           JOIN operations.promoters p ON p.id=b.promoter_id
+          LEFT JOIN operations.locations l ON l.id=r.location_id
           CROSS JOIN LATERAL (SELECT (r.checked_in_at + interval '24 hours') AT TIME ZONE 'UTC' AS at) expiry
           WHERE d.work_date BETWEEN ? AND ?
         """ + filter + """
