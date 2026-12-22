@@ -70,15 +70,15 @@ class AdminManagementController {
   }
 
   @Transactional
-  @PatchMapping("/{id}/mobile-password")
+  @PatchMapping({"/{id}/mobile-password", "/{id}/password"})
   @ResponseStatus(HttpStatus.NO_CONTENT)
   void resetMobilePassword(HttpServletRequest request,@PathVariable String id,@RequestBody PasswordReset body) {
     var actor = requireSuperAdmin(request);
     var rows = database.queryForList("""
         SELECT id,display_name,role,promoter_id FROM app_users
-        WHERE id=? AND role IN ('PROMOTER','ASM','HO','BRAND_MANAGER') FOR UPDATE
+        WHERE id=? AND role IN ('PROMOTER','ASM','HO','BRAND_MANAGER','FINANCE','PROMOTER_MANAGER','INVENTORY_MANAGER') FOR UPDATE
         """,id);
-    if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Mobile account not found.");
+    if (rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Account not found.");
     var account = rows.get(0);
     boolean promoter = "PROMOTER".equals(account.get("role"));
     String password = Objects.toString(body.password(),"");

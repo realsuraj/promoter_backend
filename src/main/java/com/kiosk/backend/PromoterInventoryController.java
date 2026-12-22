@@ -61,6 +61,7 @@ class PromoterInventoryController {
         """ + ProductPricingService.AVAILABLE_AT_LOCATION + ProductPricingService.CATALOG_ORDER,
         locationId, locationId, locationId);
     return Map.of("locationId", locationId, "locationName", locationName(locationId),
+        "locationCity", db.queryForObject("SELECT COALESCE(city,'') FROM locations WHERE id=?", String.class, locationId),
         "mondayOnly", false, "canUpdate", true, "products", products);
   }
 

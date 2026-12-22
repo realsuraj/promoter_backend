@@ -132,20 +132,20 @@ class BackOfficeInventoryController {
       throw conflict("The carton size changed. Refresh inventory and try again.");
     }
     long total = (long) boxes * size + loose;
-    if (total > Integer.MAX_VALUE) throw badRequest("Reduce the quantities. The transfer exceeds the kiosk stock limit.");
+    if (total > Integer.MAX_VALUE) throw badRequest("Reduce the quantities. The transfer exceeds the store stock limit.");
     int units = (int) total;
     String location = lockLocation(body.locationId());
     ProductPricingService.requireAvailableAt(db, body.productId(), body.locationId());
     var before = BackOfficeBalance.read(db, body.locationId(), body.productId());
-    if (boxes > before.boxes()) throw conflict("There are not enough back-office cartons at this location.");
-    if (loose > before.pcs()) throw conflict("There are not enough pieces at this location. Refresh inventory and try again.");
+    if (boxes > before.boxes()) throw conflict("There are not enough back-office cartons at this store.");
+    if (loose > before.pcs()) throw conflict("There are not enough pieces at this store. Refresh inventory and try again.");
 
     db.update("""
         INSERT INTO product_location_stock(product_id,location_id,stock) VALUES(?,?,0) ON CONFLICT DO NOTHING
         """, body.productId(), body.locationId());
     int kioskBefore = db.queryForObject("SELECT stock FROM product_location_stock WHERE product_id=? AND location_id=? FOR UPDATE",
         Integer.class, body.productId(), body.locationId());
-    if (kioskBefore > Integer.MAX_VALUE - units) throw conflict("The transfer would exceed the kiosk stock limit.");
+    if (kioskBefore > Integer.MAX_VALUE - units) throw conflict("The transfer would exceed the store stock limit.");
     var after = new BackOfficeBalance(before.boxes() - boxes, before.pcs() - loose);
     after.save(db, body.locationId(), body.productId(), before);
     db.update("UPDATE product_location_stock SET stock=? WHERE product_id=? AND location_id=?",
@@ -169,7 +169,7 @@ class BackOfficeInventoryController {
   }
 
   private String lockLocation(String id) {
-    return (String) row("SELECT name FROM locations WHERE id=? FOR KEY SHARE", id, "Location").get("name");
+    return (String) row("SELECT name FROM locations WHERE id=? FOR KEY SHARE", id, "Store").get("name");
   }
 
   private Map<String, Object> row(String sql, String id, String label) {

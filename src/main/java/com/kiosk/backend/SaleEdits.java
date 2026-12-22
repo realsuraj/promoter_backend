@@ -47,7 +47,7 @@ final class SaleEdits {
       throw invalid("Choose an existing promoter.");
     String location=draft.locationId();
     if(location!=null && db.queryForList("SELECT id FROM locations WHERE id=?",String.class,location).isEmpty())
-      throw invalid("Choose an existing kiosk.");
+      throw invalid("Choose an existing store.");
     String status=draft.status();
     if(status==null || !Set.of("CONFIRMED","REJECTED","REQUIRES_REVIEW").contains(status))
       throw invalid("Choose Confirmed, Rejected, or Requires review.");
@@ -125,7 +125,7 @@ final class SaleEdits {
       if(recordedChildren!=null) {
         line.put("children",recordedChildren);
       } else {
-        if(location==null) throw invalid("Choose a kiosk before changing product quantities or pack contents.");
+        if(location==null) throw invalid("Choose a store before changing product quantities or pack contents.");
         if(catalog==null) {
           catalog=new HashMap<>();
           for(var product:new ProductPricingService(db).mobileCatalog(location,null))
@@ -184,9 +184,9 @@ final class SaleEdits {
     if(wasConfirmed && isConfirmed && Objects.equals(oldLocation,newLocation) && oldStock.equals(newStock))
       return List.of();
     if(wasConfirmed && (oldLocation==null || oldStock.isEmpty()))
-      throw conflict("This confirmed sale has no recorded kiosk or items. Its original stock must be reconciled before changing inventory.");
+      throw conflict("This confirmed sale has no recorded store or items. Its original stock must be reconciled before changing inventory.");
     if(isConfirmed && (newLocation==null || newStock.isEmpty()))
-      throw invalid("A confirmed sale needs a kiosk and at least one product line.");
+      throw invalid("A confirmed sale needs a store and at least one product line.");
 
     var deltas=new TreeMap<StockKey,Integer>(Comparator.comparing(StockKey::productId).thenComparing(StockKey::locationId));
     oldStock.forEach((product,quantity) -> deltas.put(new StockKey(product,oldLocation),quantity));
@@ -206,7 +206,7 @@ final class SaleEdits {
           UPDATE product_location_stock SET stock=stock+? WHERE product_id=? AND location_id=?
             AND CAST(stock AS BIGINT)+? BETWEEN 0 AND 2147483647
           """,delta,key.productId(),key.locationId(),delta)!=1)
-        throw conflict(delta<0 ? "Insufficient kiosk stock for a product in this correction."
+        throw conflict(delta<0 ? "Insufficient store stock for a product in this correction."
             : "Restoring stock would exceed the kiosk stock limit.");
       InventoryMovements.record(db,key.productId(),key.locationId(),
           delta>0 ? InventoryMovements.Kind.SALE_REVERSAL : InventoryMovements.Kind.SALE,delta);

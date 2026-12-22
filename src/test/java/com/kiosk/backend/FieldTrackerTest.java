@@ -161,19 +161,19 @@ class FieldTrackerTest {
   @Test void storePhotosAreProtectedAndRemainOnEdit() throws Exception {
     String url=path+"visibility";
     String row="""
-        {"asmId":"one","city":"Delhi","start":"2026-01-02","end":"2026-01-11","brand":"Barilla",
+        {"asmId":"one","city":"Delhi, Delhi","start":"2026-01-02","end":"2026-01-11","brand":"Barilla",
         "store":"Food Square","displayType":"FSU","status":"Live"}
         """;
     var image=new ByteArrayOutputStream();
     String brand="{\"type\":\"brand\",\"name\":\"Barilla\"}";
-    String store="{\"type\":\"store\",\"name\":\"Food Square\",\"city\":\"Delhi\"}";
+    String store="{\"type\":\"store\",\"name\":\"Food Square\",\"city\":\"Delhi, Delhi\"}";
     mvc.perform(post(url+"/masters").contentType("application/json").content(brand).header("Authorization",asm)).andExpect(status().isForbidden());
-    for (String entry : new String[]{brand,store,store.replace("Delhi","Goa")})
+    for (String entry : new String[]{brand,store,store.replace("Delhi, Delhi","Baga, Goa")})
       mvc.perform(post(url+"/masters").contentType("application/json").content(entry).header("Authorization",admin)).andExpect(status().isOk());
     mvc.perform(post(url+"/masters").contentType("application/json").content(brand.replace("Barilla","barilla")).header("Authorization",admin)).andExpect(status().isConflict());
     mvc.perform(delete(url+"/masters").contentType("application/json").content(store).header("Authorization",admin)).andExpect(status().isForbidden());
-    mvc.perform(delete(url+"/masters").contentType("application/json").content(store.replace("Delhi","Goa")).header("Authorization",owner)).andExpect(status().isOk());
-    mvc.perform(multipart(url).file(data(row.replace("Delhi","Goa"))).header("Authorization",asm)).andExpect(status().isBadRequest());
+    mvc.perform(delete(url+"/masters").contentType("application/json").content(store.replace("Delhi, Delhi","Baga, Goa")).header("Authorization",owner)).andExpect(status().isOk());
+    mvc.perform(multipart(url).file(data(row.replace("Delhi, Delhi","Baga, Goa"))).header("Authorization",asm)).andExpect(status().isBadRequest());
     ImageIO.write(new BufferedImage(10,10,BufferedImage.TYPE_INT_RGB),"png",image);
     mvc.perform(multipart(url).file(data(row)).file("photo",new byte[]{1,2}).header("Authorization",admin))
       .andExpect(status().isBadRequest());

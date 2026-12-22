@@ -83,7 +83,7 @@ class FieldTrackerController {
           """,name,name);
     } else if ("store".equals(input.type())) {
       var name = field(input.name(),160,"store");
-      var city = field(input.city(),120,"city");
+      var city = IndiaCityCatalog.require(input.city());
       added = db.update("""
           INSERT INTO field_ops.stores(name,city) SELECT ?,? WHERE NOT EXISTS
           (SELECT 1 FROM field_ops.stores WHERE lower(name)=lower(?) AND lower(city)=lower(?))
@@ -179,7 +179,10 @@ class FieldTrackerController {
         // A typed outlet is registered in the same transaction as the authorized display save.
         db.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker='visibility' FOR UPDATE",Integer.class);
         var matches=db.queryForList("SELECT name,city FROM field_ops.stores WHERE lower(name)=lower(?) AND lower(city)=lower(?) ORDER BY name,city",store,city);
-        if (matches.isEmpty()) db.update("INSERT INTO field_ops.stores(name,city) VALUES(?,?)",store,city);
+        if (matches.isEmpty()) {
+          city = IndiaCityCatalog.require(city);
+          db.update("INSERT INTO field_ops.stores(name,city) VALUES(?,?)",store,city);
+        }
         else {
           store=(String)matches.get(0).get("name");
           city=(String)matches.get(0).get("city");

@@ -1,0 +1,1 @@
+ALTER TABLE locations ADD COLUMN city VARCHAR(120);

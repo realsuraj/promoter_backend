@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.*;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.*;
@@ -47,6 +48,50 @@ final class FinanceController {
   }
 
   record Dashboard(Map<String, Object> totals, List<Map<String, Object>> months, List<Map<String, Object>> breakdown) {}
+
+  record Entries(List<Map<String, Object>> rows, boolean hasMore, String nextCursor) {}
+
+  @GetMapping("/admin/finance/entries")
+  ResponseEntity<Entries> entries(HttpServletRequest request, @ModelAttribute Filters filters,
+                                  @RequestParam Map<String, String> params,
+                                  @RequestParam(required = false) String cursor,
+                                  @RequestParam(defaultValue = "25") int size) {
+    authorize((Principal) request.getAttribute("principal"));
+    if (size < 1 || size > 100)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid finance page.");
+    var where = filters.entryWhere(params);
+    if (cursor != null && !cursor.isBlank()) {
+      try {
+        String[] parts = cursor.split("/", -1);
+        if (parts.length != 2) throw new IllegalArgumentException();
+        LocalDate date = LocalDate.parse(parts[0]);
+        UUID id = UUID.fromString(parts[1]);
+        where.conditions().add("(transaction_date, entry_id) < (?, ?)");
+        where.values().add(date);
+        where.values().add(id);
+      } catch (IllegalArgumentException | java.time.DateTimeException error) {
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid finance cursor.");
+      }
+    }
+    var values = new ArrayList<>(where.values());
+    values.add(size + 1);
+    // Preserve decimal precision through JSON and JavaScript.
+    String columns = String.join(", ", FinanceFile.COLUMNS.stream()
+        .map(field -> Set.of("quantity", "alt_quantity", "rate", "value").contains(field)
+            ? field + "::text AS " + field : field).toList());
+    var rows = db.queryForList("SELECT entry_id, " + columns +
+        " FROM finance.finance_entries " + where.sql() +
+        " ORDER BY transaction_date DESC, entry_id DESC LIMIT ?", values.toArray());
+    boolean hasMore = rows.size() > size;
+    var visible = hasMore ? rows.subList(0, size) : rows;
+    String nextCursor = null;
+    if (hasMore) {
+      var last = visible.get(visible.size() - 1);
+      nextCursor = last.get("transaction_date") + "/" + last.get("entry_id");
+    }
+    return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+        .body(new Entries(visible, hasMore, nextCursor));
+  }
 
   @GetMapping("/admin/finance/dashboard")
   ResponseEntity<Dashboard> dashboard(HttpServletRequest request, @ModelAttribute Filters filters,
@@ -88,12 +133,13 @@ final class FinanceController {
 
   @GetMapping("/auth/admin/finance-export")
   void export(HttpServletRequest request, HttpServletResponse response, @ModelAttribute Filters filters,
+              @RequestParam Map<String, String> params,
               @RequestParam(defaultValue = "true") boolean compressed,
               @CookieValue(name = AdminSessionController.COOKIE, required = false) String session) throws IOException {
     if ("cross-site".equalsIgnoreCase(request.getHeader("Sec-Fetch-Site")))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cross-site downloads are unavailable.");
     authorize(tokens.backupDownloadUser(session));
-    var where = filters.where();
+    var where = filters.entryWhere(params);
     if (!exports.tryAcquire())
       throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Two exports are active. Retry shortly.");
     try {
@@ -138,6 +184,48 @@ final class FinanceController {
   record Filters(@DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
                  @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to,
                  String brand, String city, String region, String state) {
+    Where entryWhere(Map<String, String> params) {
+      var where = where();
+      for (String field : List.of("source_name", "party_name", "party_code", "item_name", "item_code",
+          "voucher_type", "voucher_no", "ledger", "sku")) {
+        String value = params.get(field);
+        if (value == null || value.isBlank()) continue;
+        if (value.length() > 128 || value.indexOf(0) >= 0)
+          throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid finance filter.");
+        boolean code = Set.of("party_code", "item_code", "voucher_no", "sku").contains(field);
+        where.conditions().add(code ? field + " = ?" : "strpos(lower(" + field + "), lower(?)) > 0");
+        where.values().add(value.strip());
+      }
+      for (String field : List.of("quantity", "alt_quantity", "rate", "value")) {
+        BigDecimal min = decimalFilter(params.get(field + "_min"));
+        BigDecimal max = decimalFilter(params.get(field + "_max"));
+        if (min != null && max != null && min.compareTo(max) > 0)
+          throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Minimum " + field + " exceeds maximum.");
+        if (min != null) {
+          where.conditions().add(field + " >= ?");
+          where.values().add(min);
+        }
+        if (max != null) {
+          where.conditions().add(field + " <= ?");
+          where.values().add(max);
+        }
+      }
+      return where;
+    }
+
+    private static BigDecimal decimalFilter(String value) {
+      if (value == null || value.isBlank()) return null;
+      try {
+        if (value.length() > 128) throw new NumberFormatException();
+        var number = new BigDecimal(value.strip());
+        if (number.precision() > 38 || number.scale() > 18 || (long) number.precision() - number.scale() > 38)
+          throw new NumberFormatException();
+        return number;
+      } catch (NumberFormatException error) {
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid finance number filter.");
+      }
+    }
+
     Where where() {
       if (from != null && to != null && from.isAfter(to))
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "The start date must be on or before the end date.");
@@ -177,6 +265,7 @@ final class FinanceController {
         Object value = values.get(i);
         // COPY has no bind parameters. Encode user text as hex so it cannot alter the SQL.
         String literal = value instanceof LocalDate date ? "DATE '" + date + "'"
+            : value instanceof BigDecimal number ? number.toPlainString()
             : "convert_from(decode('" + HexFormat.of().formatHex(value.toString().getBytes(StandardCharsets.UTF_8)) + "','hex'),'UTF8')";
         result.add(conditions.get(i).replace("?", literal));
       }

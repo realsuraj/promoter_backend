@@ -29,6 +29,7 @@ final class FinanceImports {
   private static final Logger log = LoggerFactory.getLogger(FinanceImports.class);
   static final long MAX_BYTES = 512L << 20;
   private static final long MAX_ROWS = 10_000_000L;
+  private static final long MAX_STORED_ROWS = 50_000_000L;
   private final JdbcTemplate db;
   private final TransactionTemplate transaction;
   private final Path directory;
@@ -143,7 +144,12 @@ final class FinanceImports {
   }
 
   private long load(Connection connection, Path file, boolean workbook) throws IOException, SQLException {
-    db.execute("CREATE TEMP TABLE finance_stage (LIKE finance.finance_entries) ON COMMIT DROP");
+    // The worker holds the import lock until both entries and daily totals commit.
+    long stored = db.queryForObject("SELECT COALESCE(sum(row_count), 0) FROM finance.finance_daily", Long.class);
+    long remaining = Math.max(0, MAX_STORED_ROWS - stored);
+    if (remaining == 0) throw capacityError(remaining);
+    db.execute("CREATE TEMP TABLE finance_stage ON COMMIT DROP AS SELECT " +
+        FinanceFile.COLUMN_LIST + " FROM finance.finance_entries WITH NO DATA");
     var pg = connection.unwrap(PGConnection.class);
     var copy = new PGCopyOutputStream(pg, "COPY finance_stage (" + FinanceFile.COLUMN_LIST + ") FROM STDIN WITH (FORMAT csv)", 128 * 1024);
     var output = new BufferedWriter(new OutputStreamWriter(copy, StandardCharsets.UTF_8), 64 * 1024);
@@ -152,6 +158,7 @@ final class FinanceImports {
       FinanceFile.read(file, workbook, row -> {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Import interrupted.");
         if (++rows[0] > MAX_ROWS) throw new FinanceFile.Invalid("Split the data into files of at most 10 million rows.");
+        if (rows[0] > remaining) throw capacityError(remaining);
         FinanceFile.writeCopyRow(output, row);
       });
       output.close();
@@ -173,6 +180,10 @@ final class FinanceImports {
     db.execute("INSERT INTO finance.finance_entries (" + FinanceFile.COLUMN_LIST + ") SELECT "
         + FinanceFile.COLUMN_LIST + " FROM finance_stage ORDER BY transaction_date");
     return rows[0];
+  }
+
+  private static FinanceFile.Invalid capacityError(long remaining) {
+    return new FinanceFile.Invalid("Finance capacity is 5 crore rows. Space remaining for " + remaining + " rows.");
   }
 
   private void fail(UUID id, String message) {

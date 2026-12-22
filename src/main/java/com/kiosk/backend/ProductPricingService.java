@@ -43,7 +43,7 @@ final class ProductPricingService {
     else {
       for (String id : selected) {
         var product = products.stream().filter(item -> id.equals(item.get("id"))).findFirst()
-            .orElseThrow(() -> new IllegalArgumentException("One of the selected products is unavailable at this location."));
+            .orElseThrow(() -> new IllegalArgumentException("One of the selected products is unavailable at this store."));
         included.add(id);
       }
       // A child belongs to one or more parent packs. Include those packs so the
@@ -65,7 +65,7 @@ final class ProductPricingService {
   static void requireAvailableAt(JdbcTemplate database, String productId, String locationId) {
     if (!Boolean.TRUE.equals(database.queryForObject("SELECT " + AVAILABLE_AT_LOCATION + " FROM products p WHERE p.id=?",
         Boolean.class, locationId, productId))) {
-      throw new ResponseStatusException(HttpStatus.CONFLICT,"This product is not assigned to the selected location.");
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This product is not assigned to the selected store.");
     }
   }
 
@@ -190,7 +190,7 @@ final class ProductPricingService {
       try {
         database.update("INSERT INTO product_available_locations(product_id,location_id) VALUES(?,?)", productId, locationId);
       } catch (DataIntegrityViolationException error) {
-        throw invalid("Choose product locations from the current Locations list.");
+        throw invalid("Choose product stores from the current Stores list.");
       }
     }
     database.update("DELETE FROM product_parents WHERE child_id=?",productId);
@@ -200,12 +200,12 @@ final class ProductPricingService {
 
   private Set<String> selectedLocations(Object raw) {
     if (raw == null) return Set.of();
-    if (!(raw instanceof List<?> requested) || requested.isEmpty()) throw invalid("Choose at least one location.");
+    if (!(raw instanceof List<?> requested) || requested.isEmpty()) throw invalid("Choose at least one store.");
     var distinct = new LinkedHashSet<String>();
     for (var value : requested) {
       if (!(value instanceof String id) || id.isBlank() || id.length()>80 || !distinct.add(id) ||
           database.queryForList("SELECT id FROM locations WHERE id=?", String.class, id).isEmpty()) {
-        throw invalid("Choose distinct product locations from the current Locations list.");
+        throw invalid("Choose distinct product stores from the current Stores list.");
       }
     }
     return distinct;

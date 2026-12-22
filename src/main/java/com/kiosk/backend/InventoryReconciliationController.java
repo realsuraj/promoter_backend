@@ -74,7 +74,7 @@ class InventoryReconciliationController {
       throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose an ordered date range ending today or earlier.");
     LocalDate singleDate = from.equals(to) ? from : null;
     if (db.queryForObject("SELECT COUNT(*) FROM locations WHERE id=?", Integer.class, locationId) == 0)
-      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Location not found.");
+      throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Store not found.");
     var started = db.queryForObject("SELECT started_at FROM kiosk_inventory_tracking WHERE id=1", OffsetDateTime.class);
     var start = from.atStartOfDay(ZONE).toOffsetDateTime();
     var end = to.plusDays(1).atStartOfDay(ZONE).toOffsetDateTime();
