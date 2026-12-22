@@ -66,7 +66,18 @@ jobs:
           DOCKER_CONFIG=$(mktemp -d)
           trap 'rm -rf "$DOCKER_CONFIG"' EXIT
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$image"
+          # Registry uploads can fail transiently after only some layers have been accepted.
+          for attempt in 1 2 3 4; do
+            if docker push "$image"; then
+              break
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "Image push failed after $attempt attempts." >&2
+              exit 1
+            fi
+            echo "Image push failed on attempt $attempt. Retrying..." >&2
+            sleep "$((attempt * 15))"
+          done
           digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image")
           printf 'image=%s\n' "$digest" >> "$GITHUB_OUTPUT"
           printf 'Published `%s`\n' "$digest" >> "$GITHUB_STEP_SUMMARY"
