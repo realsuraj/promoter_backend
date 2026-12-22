@@ -145,7 +145,7 @@ final class AttendanceDayService {
         FROM presence_reports r JOIN attendance_days d ON d.id=r.attendance_day_id
         LEFT JOIN locations l ON l.id=r.location_id
         LEFT JOIN promoter_photos p ON p.promoter_id=r.promoter_id AND p.punch_id=r.source_presence_id
-          AND p.kind='PUNCH_IN'
+          AND p.kind='PUNCH_IN' AND p.deleted_at IS NULL
         WHERE d.work_date>=? AND d.work_date<=? AND r.deleted_at IS NULL
         """ + (promoterId==null ? "" : " AND d.promoter_id=?") + " ORDER BY r.checked_in_at,r.id,p.uploaded_at,p.id",
         promoterId==null ? dateRange : new Object[]{dateRange[0],dateRange[1],promoterId});

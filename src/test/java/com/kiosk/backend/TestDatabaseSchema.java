@@ -103,5 +103,8 @@ final class TestDatabaseSchema {
     String tracking = new ClassPathResource("db/migration/V54__attendance_tracking_status.sql")
         .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
     new ResourceDatabasePopulator(new ByteArrayResource(tracking.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String photoDeletion = new ClassPathResource("db/migration/V55__promoter_photo_deletion.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(photoDeletion.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 }
