@@ -3,7 +3,6 @@ package com.kiosk.backend;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
@@ -11,36 +10,20 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
-import java.time.Clock;
-import java.time.DayOfWeek;
-import java.time.LocalDate;
-import java.time.ZoneId;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
-import static com.kiosk.backend.AuditEvents.Action.UPDATE;
-import static com.kiosk.backend.AuditEvents.Resource.INVENTORY;
 import static com.kiosk.backend.BackOfficeInventoryController.quantity;
 
 @RestController
 @RequestMapping("/api/v1")
 class PromoterInventoryController {
-  private static final ZoneId INVENTORY_ZONE = ZoneId.of("Asia/Kolkata");
-  private static final String POLICY = "SELECT monday_only FROM inventory_update_policy WHERE id=1";
   private final JdbcTemplate db;
   private final AuditEvents audit;
-  private final Clock clock;
-
-  @Autowired
   PromoterInventoryController(JdbcTemplate db, AuditEvents audit) {
-    this(db, audit, Clock.systemUTC());
-  }
-
-  PromoterInventoryController(JdbcTemplate db, AuditEvents audit, Clock clock) {
     this.db = db;
     this.audit = audit;
-    this.clock = clock;
   }
 
   enum Balance {
@@ -58,30 +41,8 @@ class PromoterInventoryController {
     }
   }
 
-  record Policy(Boolean mondayOnly) {}
   record Count(UUID submissionId, String locationId, Balance balance, BigDecimal quantity, BigDecimal expectedQuantity,
       BigDecimal expectedUnitsPerBox) {}
-
-  @GetMapping("/admin/inventory-policy")
-  Policy policy(HttpServletRequest request, HttpServletResponse response) {
-    requireAdmin(request);
-    response.setHeader("Cache-Control", "no-store");
-    return new Policy(mondayOnly());
-  }
-
-  @PutMapping("/admin/inventory-policy")
-  @Transactional
-  Policy updatePolicy(HttpServletRequest request, @RequestBody Policy policy) {
-    var actor = requireAdmin(request);
-    if (policy.mondayOnly() == null) throw invalid("Choose whether promoter inventory updates are limited to Mondays.");
-    boolean before = Boolean.TRUE.equals(db.queryForObject(POLICY + " FOR UPDATE", Boolean.class));
-    if (before != policy.mondayOnly()) {
-      db.update("UPDATE inventory_update_policy SET monday_only=? WHERE id=1", policy.mondayOnly());
-      audit.change(actor, UPDATE, INVENTORY, null, "Promoter inventory policy",
-          Map.of("mondayOnly", before), Map.of("mondayOnly", policy.mondayOnly()), Map.of("timezone", INVENTORY_ZONE.getId()));
-    }
-    return policy;
-  }
 
   @GetMapping("/promoter/inventory")
   @Transactional(readOnly = true)
@@ -89,7 +50,6 @@ class PromoterInventoryController {
     var actor = requirePromoter(request);
     response.setHeader("Cache-Control", "no-store");
     String locationId = assignedLocation(actor, false);
-    boolean mondayOnly = mondayOnly();
     var products = db.queryForList("""
         SELECT p.id,p.name,p.sku,p.product_role AS role,p.units_per_carton AS "unitsPerBox",
           COALESCE(k.stock,0) AS "kioskStock", COALESCE(b.cartons,0) AS boxes,
@@ -101,7 +61,7 @@ class PromoterInventoryController {
         """ + ProductPricingService.AVAILABLE_AT_LOCATION + " ORDER BY LOWER(p.name),p.id",
         locationId, locationId, locationId);
     return Map.of("locationId", locationId, "locationName", locationName(locationId),
-        "mondayOnly", mondayOnly, "canUpdate", !mondayOnly || isMonday(), "products", products);
+        "mondayOnly", false, "canUpdate", true, "products", products);
   }
 
   @PutMapping("/promoter/inventory/products/{productId}")
@@ -125,9 +85,6 @@ class PromoterInventoryController {
         throw conflict("This inventory submission ID has already been used.");
       return Map.of("quantity", count);
     }
-    if (mondayOnly() && !isMonday())
-      throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Promoter inventory updates are available only on Mondays (IST).");
-
     var product = db.queryForList("SELECT name, status, product_role, units_per_carton FROM products WHERE id=? FOR UPDATE", productId)
         .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Product not found."));
     if (!"Active".equals(product.get("status"))) throw conflict("This product is inactive. Refresh inventory.");
@@ -183,16 +140,8 @@ class PromoterInventoryController {
     return db.queryForObject("SELECT name FROM locations WHERE id=?", String.class, id);
   }
 
-  private boolean mondayOnly() { return Boolean.TRUE.equals(db.queryForObject(POLICY, Boolean.class)); }
-  private boolean isMonday() { return LocalDate.now(clock.withZone(INVENTORY_ZONE)).getDayOfWeek() == DayOfWeek.MONDAY; }
-
   private static void requireCurrent(int current, int expected) {
     if (current != expected) throw conflict("Inventory changed. Refresh and check the new balance before saving.");
-  }
-
-  private static Principal requireAdmin(HttpServletRequest request) {
-    if (request.getAttribute("principal") instanceof Principal actor && AccessRoles.isInventoryManager(actor.role())) return actor;
-    throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Administrator access required.");
   }
 
   private static Principal requirePromoter(HttpServletRequest request) {

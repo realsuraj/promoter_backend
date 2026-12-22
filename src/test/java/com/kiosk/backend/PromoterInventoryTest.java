@@ -8,9 +8,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
-import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -23,9 +20,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class PromoterInventoryTest {
   private static final String INVENTORY = "/api/v1/promoter/inventory";
-  private static final String POLICY = "/api/v1/admin/inventory-policy";
   private static final Principal PROMOTER = new Principal("user", "EMP1", "PROMOTER", "Test Promoter", "staff");
-  private static final Principal ADMIN = new Principal("admin", "admin", "ADMIN", "Admin", null);
   private static final Principal OWNER = new Principal("owner", "owner", "SUPER_ADMIN", "Owner", null);
   private final ObjectMapper json = new ObjectMapper();
   private JdbcTemplate db;
@@ -49,7 +44,7 @@ class PromoterInventoryTest {
 
   @Test
   void updatesIndividualBalancesAndShowsPromoterInEventManagement() throws Exception {
-    var api = api("2026-12-16T06:00:00Z");
+    var api = api();
     api.perform(get(INVENTORY).requestAttr("principal", PROMOTER))
         .andExpect(status().isOk())
         .andExpect(jsonPath("$.locationId").value("assigned"))
@@ -80,30 +75,25 @@ class PromoterInventoryTest {
   }
 
   @Test
-  void enforcesLocationProductAndMondayPolicyOnTheServer() throws Exception {
-    var sunday = api("2026-12-13T18:29:59Z");
-    var monday = api("2026-12-13T18:30:00Z");
-    var tuesday = api("2026-12-14T18:30:00Z");
-    sunday.perform(put(POLICY).requestAttr("principal", PROMOTER).contentType("application/json").content("{\"mondayOnly\":true}"))
-        .andExpect(status().isForbidden());
-    sunday.perform(put(POLICY).requestAttr("principal", ADMIN).contentType("application/json").content("{\"mondayOnly\":true}"))
-        .andExpect(status().isOk());
-    sunday.perform(get(INVENTORY).requestAttr("principal", PROMOTER))
+  void permitsEditsWithLegacyMondayPolicyAndStillEnforcesLocationAndProduct() throws Exception {
+    db.update("UPDATE inventory_update_policy SET monday_only=true WHERE id=1");
+    var api = api();
+    api.perform(get(INVENTORY).requestAttr("principal", PROMOTER))
         .andExpect(status().isOk())
-        .andExpect(jsonPath("$.canUpdate").value(false));
+        .andExpect(jsonPath("$.mondayOnly").value(false))
+        .andExpect(jsonPath("$.canUpdate").value(true));
     var submission = count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 15, 20);
-    save(sunday, "mini", submission, 403);
-    save(monday, "mini", count(UUID.randomUUID(), "other", "KIOSK", 8, 0), 409);
-    save(monday, "private", count(UUID.randomUUID(), "assigned", "KIOSK", 8, 0), 409);
-    save(monday, "mini", submission, 200);
-    save(tuesday, "mini", submission, 200);
-    save(tuesday, "mini", count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 4, 15), 403);
-    assertEquals(new BackOfficeBalance(2, 15), BackOfficeBalance.read(db, "assigned", "mini"));
+    save(api, "mini", count(UUID.randomUUID(), "other", "KIOSK", 8, 0), 409);
+    save(api, "private", count(UUID.randomUUID(), "assigned", "KIOSK", 8, 0), 409);
+    save(api, "mini", submission, 200);
+    save(api, "mini", submission, 200);
+    save(api, "mini", count(UUID.randomUUID(), "assigned", "PCS", 4, 15), 200);
+    assertEquals(new BackOfficeBalance(2, 4), BackOfficeBalance.read(db, "assigned", "mini"));
   }
 
-  private MockMvc api(String instant) {
+  private MockMvc api() {
     return MockMvcBuilders.standaloneSetup(
-        new PromoterInventoryController(db, audit, Clock.fixed(Instant.parse(instant), ZoneOffset.UTC)),
+        new PromoterInventoryController(db, audit),
         new AuditEventsController(audit)).build();
   }
 
