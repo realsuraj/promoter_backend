@@ -11,6 +11,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.time.LocalDate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -75,25 +76,39 @@ class PromoterInventoryTest {
   }
 
   @Test
-  void permitsEditsWithLegacyMondayPolicyAndStillEnforcesLocationAndProduct() throws Exception {
-    db.update("UPDATE inventory_update_policy SET monday_only=true WHERE id=1");
+  void scheduleLocksNewCountsButAllowsAcknowledgedRetries() throws Exception {
     var api = api();
+    var submission = count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 15, 20);
+    save(api, "mini", submission, 200);
+    var today = LocalDate.now(InventorySchedule.ZONE);
+    String settings = "/api/v1/admin/settings/inventory-schedule";
+    var weekly = Map.of("frequency", "WEEKLY", "weekday", today.plusDays(1).getDayOfWeek().getValue(), "monthDay", 1);
+    api.perform(put(settings).requestAttr("principal", PROMOTER).contentType("application/json").content(json.writeValueAsString(weekly)))
+        .andExpect(status().isForbidden());
+    api.perform(put(settings).requestAttr("principal", OWNER).contentType("application/json").content(json.writeValueAsString(weekly)))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.canUpdate").value(false));
     api.perform(get(INVENTORY).requestAttr("principal", PROMOTER))
         .andExpect(status().isOk())
-        .andExpect(jsonPath("$.mondayOnly").value(false))
-        .andExpect(jsonPath("$.canUpdate").value(true));
-    var submission = count(UUID.randomUUID(), "assigned", "LOOSE_UNITS", 15, 20);
+        .andExpect(jsonPath("$.schedule.frequency").value("WEEKLY"))
+        .andExpect(jsonPath("$.schedule.nextUpdateDate").value(today.plusDays(1).toString()))
+        .andExpect(jsonPath("$.canUpdate").value(false));
+    save(api, "mini", submission, 200);
+    save(api, "mini", count(UUID.randomUUID(), "assigned", "PCS", 4, 15), 409);
+    save(api, "mini", count(UUID.randomUUID(), "assigned", "KIOSK", 8, 0), 409);
+    api.perform(put(settings).requestAttr("principal", OWNER).contentType("application/json")
+        .content(json.writeValueAsString(Map.of("frequency", "MONTHLY", "weekday", 1, "monthDay", today.getDayOfMonth()))))
+        .andExpect(status().isOk()).andExpect(jsonPath("$.canUpdate").value(true));
     save(api, "mini", count(UUID.randomUUID(), "other", "KIOSK", 8, 0), 409);
     save(api, "private", count(UUID.randomUUID(), "assigned", "KIOSK", 8, 0), 409);
-    save(api, "mini", submission, 200);
-    save(api, "mini", submission, 200);
     save(api, "mini", count(UUID.randomUUID(), "assigned", "PCS", 4, 15), 200);
     assertEquals(new BackOfficeBalance(2, 4), BackOfficeBalance.read(db, "assigned", "mini"));
+    assertEquals(LocalDate.of(2027, 2, 28), new InventorySchedule("MONTHLY", 1, 31).nextAllowed(LocalDate.of(2027, 2, 1)));
   }
 
   private MockMvc api() {
     return MockMvcBuilders.standaloneSetup(
         new PromoterInventoryController(db, audit),
+        new InventoryScheduleController(db),
         new AuditEventsController(audit)).build();
   }
 

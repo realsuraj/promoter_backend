@@ -16,7 +16,10 @@ final class TestDatabaseSchema {
         .replace("CHECK (actor_role", "CONSTRAINT audit_events_actor_role_check CHECK (actor_role");
     new ResourceDatabasePopulator(new ByteArrayResource(audit.getBytes(StandardCharsets.UTF_8)),
         new ClassPathResource("db/migration/V18__promoter_profile_audit.sql"),
-        new ClassPathResource("db/migration/V24__promoter_inventory_counts.sql")).execute(source);
+        new ClassPathResource("db/migration/V24__promoter_inventory_counts.sql"),
+        new ByteArrayResource(new ClassPathResource("db/migration/V62__inventory_update_schedule.sql")
+            .getContentAsString(StandardCharsets.UTF_8).replace("operations.inventory_update_policy", "inventory_update_policy")
+            .getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 
   static void populate(DataSource source) throws IOException {

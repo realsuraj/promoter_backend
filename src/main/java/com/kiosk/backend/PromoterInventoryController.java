@@ -10,6 +10,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -60,9 +61,12 @@ class PromoterInventoryController {
         WHERE p.status='Active' AND
         """ + ProductPricingService.AVAILABLE_AT_LOCATION + ProductPricingService.CATALOG_ORDER,
         locationId, locationId, locationId);
+    var schedule = InventorySchedule.read(db);
+    var today = LocalDate.now(InventorySchedule.ZONE);
     return Map.of("locationId", locationId, "locationName", locationName(locationId),
         "locationCity", db.queryForObject("SELECT COALESCE(city,'') FROM locations WHERE id=?", String.class, locationId),
-        "mondayOnly", false, "canUpdate", true, "products", products);
+        "mondayOnly", "WEEKLY".equals(schedule.frequency()) && schedule.weekday() == 1,
+        "canUpdate", schedule.allows(today), "schedule", schedule.view(today), "products", products);
   }
 
   @PutMapping("/promoter/inventory/products/{productId}")
@@ -86,6 +90,10 @@ class PromoterInventoryController {
         throw conflict("This inventory submission ID has already been used.");
       return Map.of("quantity", count);
     }
+    var schedule = InventorySchedule.read(db);
+    var today = LocalDate.now(InventorySchedule.ZONE);
+    if (!schedule.allows(today))
+      throw conflict("Inventory is locked until " + schedule.nextAllowed(today) + " (IST).");
     var product = db.queryForList("SELECT name, status, product_role, units_per_carton FROM products WHERE id=? FOR UPDATE", productId)
         .stream().findFirst().orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Product not found."));
     if (!"Active".equals(product.get("status"))) throw conflict("This product is inactive. Refresh inventory.");
