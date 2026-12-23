@@ -335,7 +335,15 @@ class ApiController {
     },p.promoterId());
     return resets;
   }
-  @GetMapping("/promoter/targets") List<Map<String,Object>> targets(HttpServletRequest r){require(r,"PROMOTER");LocalDate now=LocalDate.now();return List.of(Map.of("targetType","SALES_REVENUE","scopeType","PROMOTER","periodType","MONTHLY","periodStart",now.withDayOfMonth(1).toString(),"periodEnd",now.withDayOfMonth(now.lengthOfMonth()).toString(),"targetValue",50000,"actualValue",0,"achievementPercent",0));}
+  @GetMapping("/promoter/targets") List<Map<String,Object>> targets(HttpServletRequest r) {
+    return db.queryForList("""
+      SELECT incentive_type AS "targetType",'PROMOTER' AS "scopeType",
+        CASE WHEN incentive_type='DAILY_TARGET' THEN 'DAILY' ELSE 'MONTHLY' END AS "periodType",
+        period_start AS "periodStart",period_end AS "periodEnd",target_quantity AS "targetValue",
+        actual_quantity AS "actualValue",actual_quantity*100.0/target_quantity AS "achievementPercent"
+      FROM operations.incentive_progress WHERE promoter_id=? AND NOT completed AND target_quantity IS NOT NULL
+      """,require(r,"PROMOTER").promoterId());
+  }
   @Transactional
   @PostMapping("/promoter/location-events/batch") List<Map<String,Object>> events(HttpServletRequest r,@RequestBody Map<String,List<Map<String,Object>>> body){Principal p=require(r,"PROMOTER");List<Map<String,Object>> events=body.getOrDefault("events",List.of());if(events.size()>100)throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"A location batch may contain at most 100 samples.");return locationEvidence.batch(p.promoterId(),events);}
 
@@ -451,7 +459,7 @@ class ApiController {
   @GetMapping("/admin/locations")
   List<Map<String,Object>> locations(HttpServletRequest request) {
     requireStaff(request, AccessRoles::isStaff);
-    return all("SELECT id,name,city FROM locations ORDER BY name");
+    return all("SELECT id,name,city,zone FROM locations ORDER BY name");
   }
 
   private static final String PROMOTER_FIELDS = """
@@ -593,7 +601,7 @@ class ApiController {
     var deleted=new AttendanceDayService(db).deleteEvidence(promoterId,day);
     if(deleted.gpsFixes()+deleted.punches()>0) {
       String name=db.queryForObject("SELECT name FROM promoters WHERE id=?",String.class,promoterId);
-      audit.record(actor,DELETE,ATTENDANCE,promoterId+"/"+day,name+" · "+day,
+      audit.record(actor,DELETE,ATTENDANCE,promoterId+"/"+day,name+" Â· "+day,
           Map.of("gpsFixes",deleted.gpsFixes(),"reportedPunches",deleted.punches()));
     }
   }
@@ -799,11 +807,14 @@ class ApiController {
     Principal actor = requireStaff(request, AccessRoles::isStaff);
     String name = locationName(body);
     String city = IndiaCityCatalog.require(body.get("city"));
+    String zone = BusinessZones.optional(body.get("zone"));
     String id = id();
-    try { db.update("INSERT INTO locations(id,name,city) VALUES(?,?,?)",id,name,city); }
+    try { db.update("INSERT INTO locations(id,name,city,zone) VALUES(?,?,?,?)",id,name,city,zone); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),Map.of("name",name,"city",city),Map.of());
-    return Map.of("id",id,"name",name,"city",city);
+    var saved = one("SELECT name,city,zone FROM locations WHERE id=?",id);
+    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),saved,Map.of());
+    saved.put("id",id);
+    return saved;
   }
 
   @Transactional @PatchMapping("/admin/locations/{id}")
@@ -811,11 +822,14 @@ class ApiController {
     Principal actor = require(request,"ADMIN");
     String name = locationName(body);
     String city = IndiaCityCatalog.require(body.get("city"));
-    var before = one("SELECT name,city FROM locations WHERE id=? FOR UPDATE",id);
-    try { db.update("UPDATE locations SET name=?,city=? WHERE id=?",name,city,id); }
+    var before = one("SELECT name,city,zone FROM locations WHERE id=? FOR UPDATE",id);
+    String zone = body.containsKey("zone") ? BusinessZones.optional(body.get("zone")) : (String)before.get("zone");
+    try { db.update("UPDATE locations SET name=?,city=?,zone=? WHERE id=?",name,city,zone,id); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,UPDATE,LOCATION,id,name,before,Map.of("name",name,"city",city),Map.of());
-    return Map.of("id",id,"name",name,"city",city);
+    var saved = one("SELECT name,city,zone FROM locations WHERE id=?",id);
+    audit.change(actor,UPDATE,LOCATION,id,name,before,saved,Map.of());
+    saved.put("id",id);
+    return saved;
   }
 
   private static String locationName(Map<String,Object> body) {
