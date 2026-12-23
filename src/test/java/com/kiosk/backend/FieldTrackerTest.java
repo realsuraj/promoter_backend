@@ -34,7 +34,8 @@ class FieldTrackerTest {
         .getContentAsString(java.nio.charset.StandardCharsets.UTF_8).replace("REFERENCES app_users","REFERENCES public.app_users");
     new ResourceDatabasePopulator(new org.springframework.core.io.ByteArrayResource(migration.getBytes())).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V39__field_masters_and_deletion.sql"), new ClassPathResource("db/migration/V41__mobile_tracker_accounts.sql"), new ClassPathResource("db/migration/V46__field_profiles.sql"), new ClassPathResource("db/migration/V47__visibility_allocation_details.sql"),
-        new ClassPathResource("db/migration/V56__field_activity_channels_and_zones.sql")).execute(source);
+        new ClassPathResource("db/migration/V56__field_activity_channels_and_zones.sql"),
+        new ClassPathResource("db/migration/V61__field_business_zones.sql")).execute(source);
     prepare(new JdbcTemplate(source));
   }
 
@@ -135,7 +136,7 @@ class FieldTrackerTest {
 
   @Test void scopedRecordsOverlapBothYearsAndRejectStaleChanges() throws Exception {
     String url=path+"travel";
-    mvc.perform(multipart(url).file(data(travel.replace("{","{\"zone\":\"West\","))).header("Authorization",asm))
+    mvc.perform(multipart(url).file(data(travel.replace("{","{\"zone\":\"REST OF WEST07\","))).header("Authorization",asm))
       .andExpect(status().isOk()).andExpect(jsonPath("$.serial").value(1));
     mvc.perform(get(path+"travel").param("year","2026").header("Authorization",ho)).andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].asmName").value("one"));
     mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization",ho)).andExpect(status().isForbidden());
@@ -144,7 +145,7 @@ class FieldTrackerTest {
         .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].asmName").value("one"))
         .andExpect(jsonPath("$.rows[0].serial").value(1))
         .andExpect(jsonPath("$.rows[0].city").value("Pune"))
-        .andExpect(jsonPath("$.rows[0].zone").value("West"));
+        .andExpect(jsonPath("$.rows[0].zone").value("REST OF WEST07"));
     mvc.perform(get(url).param("year","2026").header("Authorization",other)).andExpect(jsonPath("$.rows").isEmpty());
     mvc.perform(get(url).param("year","2026").header("Authorization",finance)).andExpect(status().isForbidden());
     mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization",asm)).andExpect(status().isForbidden());
@@ -180,13 +181,13 @@ class FieldTrackerTest {
     ImageIO.write(new BufferedImage(10,10,BufferedImage.TYPE_INT_RGB),"png",image);
     mvc.perform(multipart(url).file(data(row)).file("photo",new byte[]{1,2}).header("Authorization",admin))
       .andExpect(status().isBadRequest());
-    mvc.perform(multipart(url).file(data(row.replace("{","{\"zone\":\"North\",\"channel\":\"MT\",\"location\":\"South Extension\",\"allocatedBy\":\"Allocator\","))).file("photo",image.toByteArray()).header("Authorization",admin))
+    mvc.perform(multipart(url).file(data(row.replace("{","{\"zone\":\"NORTH04\",\"channel\":\"MT\",\"location\":\"South Extension\",\"allocatedBy\":\"Allocator\","))).file("photo",image.toByteArray()).header("Authorization",admin))
       .andExpect(status().isOk()).andExpect(jsonPath("$.serial").value(1));
     mvc.perform(multipart(url).file(data(row.replace("{","{\"serial\":1,\"revision\":1,"))).header("Authorization",asm))
       .andExpect(status().isOk());
     mvc.perform(get(url).param("year","2026").header("Authorization",admin))
       .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].location").value("South Extension"))
-      .andExpect(jsonPath("$.rows[0].zone").value("North"))
+      .andExpect(jsonPath("$.rows[0].zone").value("NORTH04"))
       .andExpect(jsonPath("$.rows[0].channel").value("MT"))
       .andExpect(jsonPath("$.rows[0].allocatedBy").value("Allocator"));
     mvc.perform(get(url+"/1/photo").header("Authorization",other)).andExpect(status().isNotFound());

@@ -53,7 +53,7 @@ class IncentiveController {
   @GetMapping("/admin/incentives")
   Map<String,Object> list(HttpServletRequest request) {
     require(request,"SUPER_ADMIN");
-    return Map.of("rules",db.queryForList("SELECT * FROM operations.incentive_rules ORDER BY start_date DESC,incentive_name"),
+    return Map.of("rules",db.queryForList("SELECT r.*,NOT EXISTS (SELECT 1 FROM operations.incentive_rule_pauses p WHERE p.incentive_id=r.id AND p.resumed_at IS NULL) AS active FROM operations.incentive_rules r ORDER BY start_date DESC,incentive_name"),
       "assignments",db.queryForList("SELECT a.*,p.name AS promoter_name FROM operations.incentive_assignments a JOIN operations.promoters p ON p.id=a.promoter_id ORDER BY p.name"),
       "adjustments",db.queryForList("""
         SELECT x.*,p.name AS promoter_name,r.incentive_name FROM operations.incentive_adjustments x
@@ -77,15 +77,82 @@ class IncentiveController {
   @Transactional
   Map<String,String> create(HttpServletRequest request,@RequestBody Rule rule) {
     require(request,"SUPER_ADMIN");
-    if (rule.name()==null || rule.name().isBlank() || rule.start()==null || rule.promoterIds()==null || rule.promoterIds().isEmpty())
-      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Name, start date and promoters are required");
+    validateRule(rule);
+    return Map.of("id",insertRule(rule));
+  }
+
+  private String insertRule(Rule rule) {
     String id=UUID.randomUUID().toString();
     db.update("INSERT INTO operations.incentive_rules(id,incentive_name,incentive_type,product_id,target_quantity,fixed_reward,rate_per_packet,start_date,end_date) VALUES(?,?,?,?,?,?,?,?,?)",
       id,rule.name(),rule.type(),rule.productId(),rule.target(),rule.reward(),rule.rate(),rule.start(),rule.end());
     for (String promoterId : new LinkedHashSet<>(rule.promoterIds())) {
       db.update("INSERT INTO operations.incentive_assignments(id,incentive_id,promoter_id,assigned_from) VALUES(?,?,?,?)",UUID.randomUUID().toString(),id,promoterId,rule.start());
     }
+    return id;
+  }
+
+  private void validateRule(Rule rule) {
+    if (rule.name()==null || rule.name().isBlank() || rule.name().length()>160 || rule.start()==null || rule.promoterIds()==null || rule.promoterIds().isEmpty())
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Name, start date and promoters are required");
+    if (rule.end()!=null && rule.end().isBefore(rule.start()))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"End date must be on or after the start date");
+    boolean packet="PER_PACKET".equals(rule.type());
+    if (packet ? rule.rate()==null || rule.rate().signum()<=0 || rule.target()!=null || rule.reward()!=null
+        : !("DAILY_TARGET".equals(rule.type()) || "MONTHLY_TARGET".equals(rule.type())) || rule.target()==null || rule.target()<=0 || rule.reward()==null || rule.reward().signum()<=0 || rule.rate()!=null)
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Enter valid target and reward amounts");
+  }
+
+  private Map<String,Object> lockedRule(String id) {
+    db.execute("SELECT pg_advisory_xact_lock(73951261)");
+    var rows=db.queryForList("SELECT * FROM operations.incentive_rules WHERE id=? FOR UPDATE",id);
+    if(rows.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Incentive not found");
+    return rows.get(0);
+  }
+
+  private LocalDate date(Object value) {
+    return value==null?null:LocalDate.parse(value.toString());
+  }
+
+  @PatchMapping("/admin/incentives/{id}")
+  @Transactional
+  Map<String,String> edit(HttpServletRequest request,@PathVariable String id,@RequestBody Rule rule) {
+    require(request,"SUPER_ADMIN");
+    validateRule(rule);
+    var old=lockedRule(id);
+    LocalDate today=LocalDate.now(ZoneId.of("Asia/Kolkata"));
+    LocalDate start=date(old.get("start_date")), end=date(old.get("end_date"));
+    if (end!=null && end.isBefore(today)) throw new ResponseStatusException(HttpStatus.CONFLICT,"This incentive has ended");
+    LocalDate boundary="DAILY_TARGET".equals(old.get("incentive_type"))?today:today.withDayOfMonth(1);
+    if (start.isBefore(boundary)) {
+      if (!rule.start().equals(boundary)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Changes must start at the beginning of the current incentive period");
+      db.update("UPDATE operations.incentive_rules SET end_date=? WHERE id=?",boundary.minusDays(1),id);
+      String replacement=insertRule(rule);
+      db.update("INSERT INTO operations.incentive_rule_pauses(incentive_id,paused_at,resumed_at) SELECT ?,paused_at,resumed_at FROM operations.incentive_rule_pauses WHERE incentive_id=?",replacement,id);
+      return Map.of("id",replacement);
+    }
+    db.update("UPDATE operations.incentive_rules SET incentive_name=?,incentive_type=?,product_id=?,target_quantity=?,fixed_reward=?,rate_per_packet=?,start_date=?,end_date=? WHERE id=?",
+      rule.name(),rule.type(),rule.productId(),rule.target(),rule.reward(),rule.rate(),rule.start(),rule.end(),id);
+    db.update("DELETE FROM operations.incentive_assignments WHERE incentive_id=?",id);
+    for(String promoter : new LinkedHashSet<>(rule.promoterIds()))
+      db.update("INSERT INTO operations.incentive_assignments(id,incentive_id,promoter_id,assigned_from) VALUES(?,?,?,?)",UUID.randomUUID().toString(),id,promoter,rule.start());
     return Map.of("id",id);
+  }
+
+  record Activation(boolean active) {}
+
+  @PatchMapping("/admin/incentives/{id}/status")
+  @Transactional
+  void status(HttpServletRequest request,@PathVariable String id,@RequestBody Activation activation) {
+    require(request,"SUPER_ADMIN");
+    var rule=lockedRule(id);
+    LocalDate end=date(rule.get("end_date"));
+    if(end!=null && end.isBefore(LocalDate.now(ZoneId.of("Asia/Kolkata"))))
+      throw new ResponseStatusException(HttpStatus.CONFLICT,"This incentive has ended");
+    if(activation.active()) {
+      db.update("UPDATE operations.incentive_rule_pauses SET resumed_at=CURRENT_TIMESTAMP AT TIME ZONE 'UTC' WHERE incentive_id=? AND resumed_at IS NULL",id);
+    } else {
+      db.update("INSERT INTO operations.incentive_rule_pauses(incentive_id) VALUES(?) ON CONFLICT (incentive_id) WHERE resumed_at IS NULL DO NOTHING",id);
+    }
   }
 
   @PatchMapping("/admin/incentives/{id}/end")

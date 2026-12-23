@@ -18,8 +18,6 @@ import java.util.*;
 @RequestMapping("/api/v1/admin/trackers/{tracker}")
 class FieldTrackerController {
   private static final Set<String> CHANNELS = Set.of("MT", "GT", "Ecom");
-  private static final Set<String> ZONES = Set.of(
-      "North", "North East", "East", "South East", "South", "South West", "West", "North West");
   private final JdbcTemplate db;
   private final PromoterPhotoFiles images;
 
@@ -169,7 +167,7 @@ class FieldTrackerController {
       name = people.get(0);
     }
     var city = field(input.city(),120,"city");
-    var zone = choice(input.zone(), ZONES, "zone");
+    var zone = BusinessZones.optional(input.zone());
     var channel = travel ? null : choice(input.channel(), CHANNELS, "sales channel");
     var purpose = travel ? field(input.purpose(),500,"purpose") : null;
     var brand = travel ? null : field(input.brand(),120,"brand");

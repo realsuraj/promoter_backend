@@ -459,7 +459,7 @@ class ApiController {
   @GetMapping("/admin/locations")
   List<Map<String,Object>> locations(HttpServletRequest request) {
     requireStaff(request, AccessRoles::isStaff);
-    return all("SELECT id,name,city FROM locations ORDER BY name");
+    return all("SELECT id,name,city,zone FROM locations ORDER BY name");
   }
 
   private static final String PROMOTER_FIELDS = """
@@ -807,11 +807,14 @@ class ApiController {
     Principal actor = requireStaff(request, AccessRoles::isStaff);
     String name = locationName(body);
     String city = IndiaCityCatalog.require(body.get("city"));
+    String zone = BusinessZones.optional(body.get("zone"));
     String id = id();
-    try { db.update("INSERT INTO locations(id,name,city) VALUES(?,?,?)",id,name,city); }
+    try { db.update("INSERT INTO locations(id,name,city,zone) VALUES(?,?,?,?)",id,name,city,zone); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),Map.of("name",name,"city",city),Map.of());
-    return Map.of("id",id,"name",name,"city",city);
+    var saved = one("SELECT name,city,zone FROM locations WHERE id=?",id);
+    audit.change(actor,CREATE,LOCATION,id,name,Map.of(),saved,Map.of());
+    saved.put("id",id);
+    return saved;
   }
 
   @Transactional @PatchMapping("/admin/locations/{id}")
@@ -819,11 +822,14 @@ class ApiController {
     Principal actor = require(request,"ADMIN");
     String name = locationName(body);
     String city = IndiaCityCatalog.require(body.get("city"));
-    var before = one("SELECT name,city FROM locations WHERE id=? FOR UPDATE",id);
-    try { db.update("UPDATE locations SET name=?,city=? WHERE id=?",name,city,id); }
+    var before = one("SELECT name,city,zone FROM locations WHERE id=? FOR UPDATE",id);
+    String zone = body.containsKey("zone") ? BusinessZones.optional(body.get("zone")) : (String)before.get("zone");
+    try { db.update("UPDATE locations SET name=?,city=?,zone=? WHERE id=?",name,city,zone,id); }
     catch (DuplicateKeyException error) { throw duplicateLocation(); }
-    audit.change(actor,UPDATE,LOCATION,id,name,before,Map.of("name",name,"city",city),Map.of());
-    return Map.of("id",id,"name",name,"city",city);
+    var saved = one("SELECT name,city,zone FROM locations WHERE id=?",id);
+    audit.change(actor,UPDATE,LOCATION,id,name,before,saved,Map.of());
+    saved.put("id",id);
+    return saved;
   }
 
   private static String locationName(Map<String,Object> body) {

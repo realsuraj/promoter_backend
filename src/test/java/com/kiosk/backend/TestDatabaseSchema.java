@@ -100,6 +100,9 @@ final class TestDatabaseSchema {
         .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
     new ResourceDatabasePopulator(new ByteArrayResource(minimums.getBytes(StandardCharsets.UTF_8))).execute(source);
     new ResourceDatabasePopulator(new ClassPathResource("db/migration/V53__location_city.sql")).execute(source);
+    String zones = new ClassPathResource("db/migration/V60__business_location_zones.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(zones.getBytes(StandardCharsets.UTF_8))).execute(source);
     String tracking = new ClassPathResource("db/migration/V54__attendance_tracking_status.sql")
         .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
     new ResourceDatabasePopulator(new ByteArrayResource(tracking.getBytes(StandardCharsets.UTF_8))).execute(source);
