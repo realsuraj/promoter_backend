@@ -17,6 +17,9 @@ import java.util.*;
 @RestController
 @RequestMapping("/api/v1/admin/trackers/{tracker}")
 class FieldTrackerController {
+  private static final Set<String> CHANNELS = Set.of("MT", "GT", "Ecom");
+  private static final Set<String> ZONES = Set.of(
+      "North", "North East", "East", "South East", "South", "South West", "West", "North West");
   private final JdbcTemplate db;
   private final PromoterPhotoFiles images;
 
@@ -27,7 +30,8 @@ class FieldTrackerController {
 
   record Activity(Integer serial, Integer revision, String asmId, String asmName, String city,
                   LocalDate start, LocalDate end, String status, String purpose, String brand,
-                  String store, String displayType, String location, String allocatedBy, boolean removePhoto, boolean createOutlet) {}
+                  String store, String displayType, String location, String allocatedBy, boolean removePhoto,
+                  boolean createOutlet, String channel, String zone) {}
 
   private Principal authorize(HttpServletRequest request, String tracker) {
     if (!(request.getAttribute("principal") instanceof Principal actor)
@@ -46,7 +50,7 @@ class FieldTrackerController {
     boolean admin = AccessRoles.canManageField(actor.role());
     var rows = db.queryForList("""
         SELECT a.serial_no AS serial,a.revision,a.asm_id AS "asmId",COALESCE(u.display_name,a.asm_name) AS "asmName",
-               a.city,a.start_date AS "start",a.end_date AS "end",a.status,a.purpose,a.brand,
+               a.city,a.zone,a.channel,a.start_date AS "start",a.end_date AS "end",a.status,a.purpose,a.brand,
                a.store_name AS store,a.display_type AS "displayType",a.outlet_location AS location,
                a.allocated_by_name AS "allocatedBy",a.photo IS NOT NULL AS "hasPhoto"
         FROM field_ops.activities a LEFT JOIN app_users u ON u.id=a.asm_id
@@ -165,6 +169,8 @@ class FieldTrackerController {
       name = people.get(0);
     }
     var city = field(input.city(),120,"city");
+    var zone = choice(input.zone(), ZONES, "zone");
+    var channel = travel ? null : choice(input.channel(), CHANNELS, "sales channel");
     var purpose = travel ? field(input.purpose(),500,"purpose") : null;
     var brand = travel ? null : field(input.brand(),120,"brand");
     var store = travel ? null : field(input.store(),160,"store");
@@ -207,22 +213,30 @@ class FieldTrackerController {
       serial = db.queryForObject("SELECT last_number FROM field_ops.counters WHERE tracker=?",Integer.class,tracker);
       db.update("""
           INSERT INTO field_ops.activities(tracker,serial_no,asm_id,asm_name,city,start_date,end_date,status,
-            purpose,brand,store_name,display_type,outlet_location,allocated_by_name,photo,updated_by,store_manager_id)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            purpose,brand,store_name,display_type,outlet_location,allocated_by_name,photo,updated_by,store_manager_id,channel,zone)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
           """,tracker,serial,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,location,
-          travel ? null : Objects.toString(allocatedBy,actor.name()),jpeg,actor.id(),AccessRoles.BRAND_MANAGER.equals(actor.role()) ? actor.id() : null);
+          travel ? null : Objects.toString(allocatedBy,actor.name()),jpeg,actor.id(),
+          AccessRoles.BRAND_MANAGER.equals(actor.role()) ? actor.id() : null,channel,zone);
     } else {
       int changed = db.update("""
           UPDATE field_ops.activities SET asm_id=?,asm_name=?,city=?,start_date=?,end_date=?,status=?,purpose=?,
             brand=?,store_name=?,display_type=?,outlet_location=COALESCE(?,outlet_location),
             allocated_by_name=COALESCE(?,allocated_by_name),photo=CASE WHEN ? THEN ? ELSE photo END,
-            updated_by=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1
+            updated_by=?,updated_at=CURRENT_TIMESTAMP,revision=revision+1,
+            channel=COALESCE(?,channel),zone=COALESCE(?,zone)
           WHERE tracker=? AND serial_no=? AND revision=? AND deleted_at IS NULL AND (? OR asm_id=? OR store_manager_id=?)
           """,asmId,name,city,input.start(),input.end(),input.status(),purpose,brand,store,display,location,allocatedBy,
-          jpeg!=null || input.removePhoto(),jpeg,actor.id(),tracker,serial,input.revision(),admin,actor.id(),actor.id());
+          jpeg!=null || input.removePhoto(),jpeg,actor.id(),channel,zone,tracker,serial,input.revision(),admin,actor.id(),actor.id());
       if (changed != 1) throw new ResponseStatusException(HttpStatus.CONFLICT,"Activity changed or unavailable. Refresh and try again.");
     }
     return Map.of("serial",serial);
+  }
+
+  private String choice(String value, Set<String> options, String label) {
+    if (value == null || value.isBlank()) return null;
+    if (!options.contains(value)) throw invalid("Choose a valid " + label + ".");
+    return value;
   }
 
   private String field(String value,int max,String label) {

@@ -58,6 +58,16 @@ final class PackSalesService {
         return Map.of("transactionId",existing.get(0).get("transaction_id"));
       }
     }
+    LocalDateTime createdAt = LocalDateTime.now(ZoneOffset.UTC);
+    if (body.get("createdAt") instanceof String timestamp) {
+      try {
+        createdAt = LocalDateTime.ofInstant(java.time.Instant.parse(timestamp), ZoneOffset.UTC);
+      } catch (java.time.format.DateTimeParseException error) {
+        throw new IllegalArgumentException("Invalid sale date.");
+      }
+      if (createdAt.isAfter(LocalDateTime.now(ZoneOffset.UTC).plusMinutes(5)))
+        throw new IllegalArgumentException("Sale date cannot be in the future.");
+    }
     String location = Objects.toString(db.queryForMap("SELECT location_id FROM promoters WHERE id=?",promoterId).get("location_id"), "");
     if (location.isBlank()) throw new IllegalArgumentException("Assign a kiosk before recording sales.");
     if (!(body.get("items") instanceof List<?> items) || items.isEmpty() || items.size()>50) throw new IllegalArgumentException("A sale must contain 1 to 50 parents.");
@@ -86,7 +96,7 @@ final class PackSalesService {
       InventoryMovements.record(db, entry.getKey(), location, InventoryMovements.Kind.SALE, -entry.getValue());
     }
     String saleId=UUID.randomUUID().toString(), transactionId="SALE-"+UUID.randomUUID().toString().substring(0,8).toUpperCase();
-    db.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)",saleId,transactionId,promoterId,LocalDateTime.now(ZoneOffset.UTC),total,"CONFIRMED",key,location);
+    db.update("INSERT INTO sales(id,transaction_id,promoter_id,created_at,total_amount,status,idempotency_key,location_id) VALUES(?,?,?,?,?,?,?,?)",saleId,transactionId,promoterId,createdAt,total,"CONFIRMED",key,location);
     for (var item : resolved) db.update("INSERT INTO sale_items(id,sale_id,product_id,product_name,sku,quantity,unit_price,children_json) VALUES(?,?,?,?,?,?,?,?)",
         UUID.randomUUID().toString(),saleId,item.get("productId"),item.get("productName"),item.get("sku"),item.get("quantity"),item.get("unitPrice"),json(item.get("children")));
     return Map.of("transactionId",transactionId,"totalAmount",total,"status","CONFIRMED");
