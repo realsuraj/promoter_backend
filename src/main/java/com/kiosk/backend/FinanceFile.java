@@ -126,13 +126,32 @@ final class FinanceFile {
       var row = new String[HEADERS.size()];
       for (int index = 0; index < mapping.length; index++) {
         int col = mapping[index];
-        String value = col < fields.size() ? fields.get(col) : null;
-        if (value != null && value.indexOf(0) >= 0) throw invalid(line, "invalid character in " + HEADERS.get(index));
+        row[index] = col < fields.size() ? fields.get(col) : null;
+      }
+      sink.accept(normalizeRow(row, numeric != null && numeric.get(mapping[1]), date1904, sheet + " row " + line));
+    }
+
+    void requireDataHeader() throws Invalid {
+      if (mapping == null) throw new Invalid(sheet + " has no finance header.");
+    }
+
+    private Invalid invalid(long row, String reason) {
+      return invalidRow(sheet + " row " + row, reason);
+    }
+  }
+
+  static String[] normalizeRow(String[] fields, boolean excelDate, boolean date1904, String location) throws Invalid {
+      var row = new String[HEADERS.size()];
+      for (int index = 0; index < row.length; index++) {
+        String value = fields[index];
+        String header = HEADERS.get(index);
+        if (value != null && (value.indexOf(0) >= 0 || value.length() > 32767))
+          throw invalidRow(location, "invalid text in " + header);
         if (index == 1) {
           try {
-            row[index] = parseDate(value, numeric != null && numeric.get(col), date1904).toString();
+            row[index] = parseDate(value, excelDate, date1904).toString();
           } catch (RuntimeException error) {
-            throw invalid(line, "invalid DATE. Use an Excel date, yyyy-mm-dd, or day/month/year");
+            throw invalidRow(location, "invalid DATE. Use an Excel date, yyyy-mm-dd, or day/month/year");
           }
         } else if (index >= 6 && index <= 9) {
           if (value == null || value.isBlank()) continue;
@@ -142,25 +161,20 @@ final class FinanceFile {
               throw new NumberFormatException();
             row[index] = number.toPlainString();
           } catch (NumberFormatException error) {
-            throw invalid(line, "invalid number in " + HEADERS.get(index));
+            throw invalidRow(location, "invalid number in " + header);
           }
         } else if (index >= 14) {
           row[index] = Objects.toString(value, "").strip();
-          if (row[index].length() > 128) throw invalid(line, HEADERS.get(index) + " is longer than 128 characters");
+          if (row[index].length() > 128) throw invalidRow(location, header + " is longer than 128 characters");
         } else {
           row[index] = value == null || value.isEmpty() ? null : value;
         }
       }
-      sink.accept(row);
-    }
+      return row;
+  }
 
-    void requireDataHeader() throws Invalid {
-      if (mapping == null) throw new Invalid(sheet + " has no finance header.");
-    }
-
-    private Invalid invalid(long row, String reason) {
-      return new Invalid(sheet + " row " + row + ": " + reason + ".");
-    }
+  private static Invalid invalidRow(String location, String reason) {
+    return new Invalid(location + ": " + reason + ".");
   }
 
   private static LocalDate parseDate(String raw, boolean numeric, boolean date1904) {

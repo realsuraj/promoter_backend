@@ -33,8 +33,7 @@ class FieldTrackerController {
 
   private Principal authorize(HttpServletRequest request, String tracker) {
     if (!(request.getAttribute("principal") instanceof Principal actor)
-        || !(AccessRoles.canManageField(actor.role()) || AccessRoles.ASM.equals(actor.role())
-            || (AccessRoles.BRAND_MANAGER.equals(actor.role()) && "visibility".equals(tracker))))
+        || !AccessRoles.isEmployee(actor.role()))
       throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Tracker access required.");
     if (!Set.of("travel","visibility").contains(tracker))
       throw new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown tracker.");
@@ -45,7 +44,7 @@ class FieldTrackerController {
   Map<String,Object> list(HttpServletRequest request, @PathVariable String tracker, @RequestParam int year) {
     var actor = authorize(request,tracker);
     if (year < 1900 || year > 9999) throw invalid("Invalid year.");
-    boolean admin = AccessRoles.canManageField(actor.role());
+    boolean allEmployees = AccessRoles.isEmployee(actor.role());
     var rows = db.queryForList("""
         SELECT a.serial_no AS serial,a.revision,a.asm_id AS "asmId",COALESCE(u.display_name,a.asm_name) AS "asmName",
                a.city,a.zone,a.channel,a.start_date AS "start",a.end_date AS "end",a.status,a.purpose,a.brand,
@@ -54,10 +53,10 @@ class FieldTrackerController {
         FROM field_ops.activities a LEFT JOIN app_users u ON u.id=a.asm_id
         WHERE a.tracker=? AND a.deleted_at IS NULL AND a.start_date<=? AND a.end_date>=? AND (? OR a.asm_id=? OR a.store_manager_id=?)
         ORDER BY a.start_date,a.serial_no
-        """,tracker,LocalDate.of(year,12,31),LocalDate.of(year,1,1),admin,actor.id(),actor.id());
+        """,tracker,LocalDate.of(year,12,31),LocalDate.of(year,1,1),allEmployees,actor.id(),actor.id());
     var people = db.queryForList("""
         SELECT id,display_name AS name,login FROM app_users WHERE role='ASM' AND (? OR id=?) ORDER BY display_name,id
-        """,admin || AccessRoles.BRAND_MANAGER.equals(actor.role()),actor.id());
+        """,allEmployees,actor.id());
     return Map.of("rows",rows,"people",people,"masters",tracker.equals("visibility") ? masters() : Map.of());
   }
 
@@ -139,7 +138,7 @@ class FieldTrackerController {
     var results = db.queryForList("""
         SELECT photo FROM field_ops.activities WHERE tracker=? AND serial_no=?
           AND deleted_at IS NULL AND photo IS NOT NULL AND (? OR asm_id=? OR store_manager_id=?)
-        """,byte[].class,tracker,serial,AccessRoles.canManageField(actor.role()),actor.id(),actor.id());
+        """,byte[].class,tracker,serial,AccessRoles.isEmployee(actor.role()),actor.id(),actor.id());
     if (results.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Photo unavailable.");
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG).body(results.get(0));
   }
@@ -150,6 +149,9 @@ class FieldTrackerController {
       @RequestPart("activity") Activity input,@RequestPart(value="photo",required=false) MultipartFile photo) {
     var actor = authorize(request,tracker);
     boolean admin = AccessRoles.canManageField(actor.role()), travel = tracker.equals("travel");
+    if (!(admin || AccessRoles.ASM.equals(actor.role())
+        || (AccessRoles.BRAND_MANAGER.equals(actor.role()) && !travel)))
+      throw new ResponseStatusException(HttpStatus.FORBIDDEN,"You can view tracker records but cannot edit them.");
     var statuses = travel ? Set.of("Planned","Completed","Cancelled") : Set.of("Planned","Live","Completed","Not executed");
     if (!statuses.contains(Objects.toString(input.status(),""))) throw invalid("Choose a valid status.");
     if (input.start()==null || input.end()==null || input.start().getYear()<1900 || input.end().getYear()>9999
