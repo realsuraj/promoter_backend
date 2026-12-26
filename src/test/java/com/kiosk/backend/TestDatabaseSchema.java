@@ -47,6 +47,9 @@ final class TestDatabaseSchema {
     String resets=new ClassPathResource("db/migration/V48__attendance_resets.sql").getContentAsString(StandardCharsets.UTF_8)
         .replace("operations.attendance_days", "attendance_days").split(";",2)[0]+";";
     new ResourceDatabasePopulator(new ByteArrayResource(resets.getBytes(StandardCharsets.UTF_8))).execute(source);
+    String weekOff=new ClassPathResource("db/migration/V64__promoter_week_off.sql")
+        .getContentAsString(StandardCharsets.UTF_8).replace("operations.", "");
+    new ResourceDatabasePopulator(new ByteArrayResource(weekOff.getBytes(StandardCharsets.UTF_8))).execute(source);
   }
 
   static void populateBeforeSuperAdmin(DataSource source) throws IOException {

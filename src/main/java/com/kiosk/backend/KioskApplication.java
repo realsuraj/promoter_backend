@@ -466,7 +466,8 @@ class ApiController {
       SELECT id,employee_code AS "employeeCode",name,mobile,email,location,location_id AS "locationId",
              latitude,longitude,geofence_radius_meters AS "geofenceRadiusMeters",target_hours AS "targetHours",
              CAST(shift_starts_at AS TEXT) AS "shiftStartsAt",CAST(shift_ends_at AS TEXT) AS "shiftEndsAt",
-             shift_timezone AS "shiftTimezone",presence_interval_minutes AS "presenceIntervalMinutes",status FROM promoter_details
+             shift_timezone AS "shiftTimezone",presence_interval_minutes AS "presenceIntervalMinutes",
+             week_off AS "weekOff",status FROM promoter_details
       """;
 
   @GetMapping("/admin/promoters")
@@ -959,17 +960,22 @@ class ApiController {
     LocalTime shiftStart=validShiftTime(fields,"shiftStartsAt","09:00");
     LocalTime shiftEnd=validShiftTime(fields,"shiftEndsAt","17:00");
     String timezone=validZone(fields.get("shiftTimezone"));
+    String weekOff=Objects.toString(fields.get("weekOff"),"").trim();
+    if (weekOff.isEmpty()) weekOff=null;
+    else if (!Set.of("Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday").contains(weekOff))
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST,"Choose a weekday for the weekly day off.");
     String sql = create ? """
         INSERT INTO promoters(employee_code,name,mobile,email,location_id,target_hours,status,latitude,longitude,
-          geofence_radius_meters,shift_starts_at,shift_ends_at,shift_timezone,presence_interval_minutes,id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          geofence_radius_meters,shift_starts_at,shift_ends_at,shift_timezone,presence_interval_minutes,week_off,id)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """ : """
         UPDATE promoters SET employee_code=?,name=?,mobile=?,email=?,location_id=?,target_hours=?,status=?,latitude=?,
-          longitude=?,geofence_radius_meters=?,shift_starts_at=?,shift_ends_at=?,shift_timezone=?,presence_interval_minutes=? WHERE id=?
+          longitude=?,geofence_radius_meters=?,shift_starts_at=?,shift_ends_at=?,shift_timezone=?,presence_interval_minutes=?,week_off=? WHERE id=?
         """;
     try {
       db.update(sql,code,name,fields.get("mobile"),fields.get("email"),locationId,hours,status,
           validOptionalCoordinate(fields,"latitude",-90,90),validOptionalCoordinate(fields,"longitude",-180,180),
-          validCoordinate(fields,"geofenceRadiusMeters",1,10000),shiftStart,shiftEnd,timezone,interval,id);
+          validCoordinate(fields,"geofenceRadiusMeters",1,10000),shiftStart,shiftEnd,timezone,interval,weekOff,id);
       if (create) db.update("""
           INSERT INTO app_users(id,login,password_hash,role,display_name,promoter_id)
           VALUES(?,?,?,'PROMOTER',?,?)
