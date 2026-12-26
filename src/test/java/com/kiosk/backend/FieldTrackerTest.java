@@ -112,10 +112,12 @@ class FieldTrackerTest {
     return new MockMultipartFile("activity","activity.json","application/json",json.getBytes());
   }
 
-  @Test void brandManagerCanOnlySeeVisibilityAndCannotAccessOtherModules() throws Exception {
+  @Test void brandManagerCanReadBothTrackersButCannotEditTravelOrAccessOtherModules() throws Exception {
     mvc.perform(get(path+"visibility").param("year","2026").header("Authorization",brandManager))
       .andExpect(status().isOk()).andExpect(jsonPath("$.people.length()").value(2));
     mvc.perform(get(path+"travel").param("year","2026").header("Authorization",brandManager))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.people.length()").value(2));
+    mvc.perform(multipart(path+"travel").file(data(travel)).header("Authorization",brandManager))
       .andExpect(status().isForbidden());
     mvc.perform(get("/api/v1/promoter/profile").header("Authorization",brandManager))
       .andExpect(status().isForbidden());
@@ -146,7 +148,9 @@ class FieldTrackerTest {
         .andExpect(jsonPath("$.rows[0].serial").value(1))
         .andExpect(jsonPath("$.rows[0].city").value("Pune"))
         .andExpect(jsonPath("$.rows[0].zone").value("REST OF WEST07"));
-    mvc.perform(get(url).param("year","2026").header("Authorization",other)).andExpect(jsonPath("$.rows").isEmpty());
+    mvc.perform(get(url).param("year","2026").header("Authorization",other))
+      .andExpect(status().isOk()).andExpect(jsonPath("$.rows[0].asmName").value("one"))
+      .andExpect(jsonPath("$.people.length()").value(2));
     mvc.perform(get(url).param("year","2026").header("Authorization",finance)).andExpect(status().isForbidden());
     mvc.perform(get("/api/v1/admin/finance/dashboard").header("Authorization",asm)).andExpect(status().isForbidden());
     String edit=travel.replace("{","{\"serial\":1,\"revision\":1,").replace("Planned","Completed");
