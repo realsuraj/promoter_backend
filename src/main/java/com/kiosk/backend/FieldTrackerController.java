@@ -138,7 +138,7 @@ class FieldTrackerController {
     var results = db.queryForList("""
         SELECT photo FROM field_ops.activities WHERE tracker=? AND serial_no=?
           AND deleted_at IS NULL AND photo IS NOT NULL AND (? OR asm_id=? OR store_manager_id=?)
-        """,byte[].class,tracker,serial,AccessRoles.isEmployee(actor.role()),actor.id(),actor.id());
+        """,byte[].class,tracker,serial,AccessRoles.canManageField(actor.role()),actor.id(),actor.id());
     if (results.isEmpty()) throw new ResponseStatusException(HttpStatus.NOT_FOUND,"Photo unavailable.");
     return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(MediaType.IMAGE_JPEG).body(results.get(0));
   }
