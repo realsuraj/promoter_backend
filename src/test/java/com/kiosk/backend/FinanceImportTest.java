@@ -9,6 +9,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import jakarta.servlet.http.Cookie;
@@ -25,6 +26,8 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class FinanceImportTest {
+  private static final String ROW_IMPORTS = "/api/v1/admin/finance/row-imports/";
+  private static final com.fasterxml.jackson.databind.ObjectMapper JSON = new com.fasterxml.jackson.databind.ObjectMapper();
   @TempDir Path work;
 
   @Test void workbookStreamsSharedStringsAndExcelDatesAcrossSheets() throws Exception {
@@ -117,8 +120,28 @@ class FinanceImportTest {
       String first = "sales,17/12/2026,\"Party, Inc\",0001,Item,003,7,1.5,1,10.25,Sale,V1,Ledger,S1,Brand A,Pune,West,MH\r\n";
       String second = "sales,2026-12-18,=1+1,0002,Item,003,-1,2,2,-2,Return,V2,Ledger,S1,Brand A,Mumbai,West,MH\r\n";
       mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "sales.csv").header("Authorization", auth)
-          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second)).andExpect(status().isAccepted());
+          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second)).andExpect(status().isMethodNotAllowed());
+      var firstRow = List.of("sales", "2026-12-17", "Party, Inc", "0001", "Item", "003", "7", "1.5", "1",
+          "10.25", "Sale", "V1", "Ledger", "S1", "Brand A", "Pune", "West", "MH");
+      var secondRow = List.of("sales", "2026-12-18", "=1+1", "0002", "Item", "003", "-1", "2", "2",
+          "-2", "Return", "V2", "Ledger", "S1", "Brand A", "Mumbai", "West", "MH");
+      String digest = "a".repeat(64);
+      String job = ROW_IMPORTS + UUID.randomUUID();
+      byte[] metadata = JSON.writeValueAsBytes(Map.of("filename", "sales.csv", "digest", digest, "rowCount", 2));
+      mvc.perform(put(job).header("Authorization", auth).contentType(MediaType.APPLICATION_JSON)
+          .content(metadata)).andExpect(status().isNoContent());
+      mvc.perform(put(job).header("Authorization", auth).contentType(MediaType.APPLICATION_JSON)
+          .content(metadata)).andExpect(status().isNoContent());
+      sendBatch(mvc, auth, job, 0, List.of(firstRow));
+      sendBatch(mvc, auth, job, 0, List.of(firstRow));
+      mvc.perform(post(job + "/complete").header("Authorization", auth)).andExpect(status().isConflict());
+      assertEquals(0L, db.queryForObject("SELECT count(*) FROM finance.finance_entries", Long.class));
+      sendBatch(mvc, auth, job, 1, List.of(secondRow));
+      mvc.perform(post(job + "/complete").header("Authorization", auth)).andExpect(status().isAccepted());
+      mvc.perform(post(job + "/complete").header("Authorization", auth)).andExpect(status().isAccepted());
       awaitImports(worker, db);
+      assertEquals(0L, db.queryForObject("SELECT count(*) FROM finance.finance_import_batches", Long.class));
+      assertFalse(Files.exists(work.resolve(job.substring(ROW_IMPORTS.length()) + ".upload")));
       var firstPage = mvc.perform(get("/api/v1/admin/finance/entries").header("Authorization", auth).param("size", "1"))
           .andExpect(status().isOk()).andExpect(jsonPath("$.rows.length()").value(1))
           .andExpect(jsonPath("$.rows[0].voucher_no").value("V2")).andExpect(jsonPath("$.hasMore").value(true))
@@ -138,14 +161,17 @@ class FinanceImportTest {
           .andExpect(status().isOk()).andExpect(jsonPath("$.totals.value").value("8.25"))
           .andExpect(jsonPath("$.totals.rows").value("2")).andExpect(jsonPath("$.months[0].month").value("2026-12"))
           .andExpect(jsonPath("$.breakdown[0].label").value("Brand A"));
-      mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "duplicate.csv").header("Authorization", auth)
-          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second)).andExpect(status().isConflict());
-      mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "invalid.csv").header("Authorization", auth)
-          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + second.replace("-2,Return", "abc,Return")))
-          .andExpect(status().isAccepted());
-      awaitImports(worker, db);
+      mvc.perform(put(ROW_IMPORTS + UUID.randomUUID()).header("Authorization", auth)
+          .contentType(MediaType.APPLICATION_JSON).content(metadata)).andExpect(status().isConflict());
+      String invalidJob = startImport(mvc, auth, "invalid.csv", "b".repeat(64));
+      sendBatch(mvc, auth, invalidJob, 0, List.of(firstRow));
+      var invalid = new ArrayList<>(secondRow);
+      invalid.set(9, "abc");
+      mvc.perform(put(invalidJob + "/batches/1").header("Authorization", auth).contentType(MediaType.APPLICATION_JSON)
+          .content(JSON.writeValueAsBytes(List.of(invalid)))).andExpect(status().isBadRequest());
+      mvc.perform(delete(invalidJob).header("Authorization", auth)).andExpect(status().isNoContent());
       assertEquals(2L, db.queryForObject("SELECT count(*) FROM finance.finance_entries", Long.class));
-      assertEquals("FAILED", db.queryForObject("SELECT status FROM finance.finance_imports WHERE filename = 'invalid.csv'", String.class));
+      assertEquals(0L, db.queryForObject("SELECT count(*) FROM finance.finance_import_batches", Long.class));
 
       var download = mvc.perform(get(FinanceController.DOWNLOAD_PATH).cookie(cookie).param("voucher_no", "V2"))
           .andExpect(status().isOk()).andExpect(content().contentType("application/gzip")).andReturn().getResponse();
@@ -157,8 +183,9 @@ class FinanceImportTest {
       }
       // Simulate one remaining slot and verify that the whole two-row file rolls back.
       db.update("UPDATE finance.finance_daily SET row_count=49999998 WHERE city='Pune'");
-      mvc.perform(post("/api/v1/admin/finance/imports").param("filename", "capacity.csv").header("Authorization", auth)
-          .contentType(MediaType.APPLICATION_OCTET_STREAM).content(csv + first + first)).andExpect(status().isAccepted());
+      String capacityJob = startImport(mvc, auth, "capacity.csv", "c".repeat(64));
+      sendBatch(mvc, auth, capacityJob, 0, List.of(firstRow, firstRow));
+      mvc.perform(post(capacityJob + "/complete").header("Authorization", auth)).andExpect(status().isAccepted());
       awaitImports(worker, db);
       assertTrue(db.queryForObject("SELECT error FROM finance.finance_imports WHERE filename='capacity.csv'", String.class)
           .contains("5 crore"));
@@ -180,10 +207,12 @@ class FinanceImportTest {
           for (int i = 0; i < batch; i++) output.write(sample[i % sample.length]);
         }
         long start = System.nanoTime();
-        try (var input = Files.newInputStream(fixture)) {
-          worker.enqueue("benchmark.csv", Files.size(fixture), input,
-              new Principal("finance-test", "finance", "FINANCE", "Finance User", null));
-        }
+        UUID legacyJob = UUID.randomUUID();
+        Files.move(fixture, work.resolve(legacyJob + ".upload"));
+        db.update("""
+            INSERT INTO finance.finance_imports (id, filename, file_sha256, uploaded_by)
+            VALUES (?, 'benchmark.csv', ?, 'finance-test')
+            """, legacyJob, "d".repeat(64));
         awaitImports(worker, db, Duration.ofMinutes(2));
         long imported = System.nanoTime();
         System.out.println("Storage bytes " + db.queryForMap("""
@@ -211,6 +240,19 @@ class FinanceImportTest {
     } finally {
       worker.shutdown();
     }
+  }
+
+  private static String startImport(MockMvc mvc, String auth, String filename, String digest) throws Exception {
+    String job = ROW_IMPORTS + UUID.randomUUID();
+    mvc.perform(put(job).header("Authorization", auth).contentType(MediaType.APPLICATION_JSON)
+        .content(JSON.writeValueAsBytes(Map.of("filename", filename, "digest", digest, "rowCount", 2))))
+        .andExpect(status().isNoContent());
+    return job;
+  }
+
+  private static void sendBatch(MockMvc mvc, String auth, String job, int index, List<List<String>> rows) throws Exception {
+    mvc.perform(put(job + "/batches/" + index).header("Authorization", auth).contentType(MediaType.APPLICATION_JSON)
+        .content(JSON.writeValueAsBytes(rows))).andExpect(status().isNoContent());
   }
 
   private static void awaitImports(FinanceImports worker, JdbcTemplate db) throws InterruptedException {

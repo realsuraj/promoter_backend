@@ -274,6 +274,8 @@ final class AttendanceDayService {
     var work=workTime(samples,punches);
     var kiosk=kioskTime(samples,punches,cadence,profile,now);
     result.put("workMinutes",work.minutes());
+    result.put("punchSeconds",reportedSeconds(
+        reports.stream().filter(r -> r.get("checked_out_at") != null).toList(),Instant.MIN,Instant.MAX,now));
     result.put("kioskInSeconds",kiosk.inside().toSeconds());
     result.put("kioskOutSeconds",kiosk.outside().toSeconds());
     result.put("firstPunchInAt",work.firstPunch()==null ? null : work.firstPunch().toString());
@@ -434,6 +436,10 @@ final class AttendanceDayService {
   }
 
   private long reportedMinutes(List<Map<String,Object>> reports,Instant start,Instant end,Instant now) {
+    return reportedSeconds(reports,start,end,now)/60;
+  }
+
+  private long reportedSeconds(List<Map<String,Object>> reports,Instant start,Instant end,Instant now) {
     var ranges=new ArrayList<Instant[]>();
     for(var report:reports) {
       Instant a=max(start,instant(report.get("checked_in_at")));
@@ -447,7 +453,7 @@ final class AttendanceDayService {
       else if(!r[0].isAfter(b)) b=max(b,r[1]);
       else { seconds+=Duration.between(a,b).toSeconds();a=r[0];b=r[1]; }
     }
-    return (seconds+(a==null ? 0 : Duration.between(a,b).toSeconds()))/60;
+    return seconds+(a==null ? 0 : Duration.between(a,b).toSeconds());
   }
 
   private Map<String,Object> sampleView(Map<String,Object> sample,ZoneId zone,Map<String,Object> profile) {

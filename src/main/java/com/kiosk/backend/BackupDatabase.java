@@ -39,6 +39,9 @@ final class BackupDatabase {
       tables.put("finance_entries", name("finance", "finance_entries"));
       tables.put("finance_daily", name("finance", "finance_daily"));
     }
+    if (installed.compareTo(MigrationVersion.fromVersion("63")) >= 0) {
+      tables.put("finance_import_batches", name("finance", "finance_import_batches"));
+    }
     if (installed.compareTo(MigrationVersion.fromVersion("38")) >= 0) {
       tables.put("field_counters", name("field_ops", "counters"));
       if (installed.compareTo(MigrationVersion.fromVersion("39")) >= 0) {
